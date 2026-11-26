@@ -86,3 +86,28 @@ Both check and execution use the same observer. Canonical bytes are UTF-8 compac
 - WP4 calls its image identity field `imageDigests`. For this launcher those values are Docker Engine image IDs, corroborated by the running container and local image inspection. The field does not assert registry manifest digests or image signatures.
 
 These are locally reproducible rehearsal facts. Gate E still requires independently bound source and environment provenance, immutable image provenance, and full evidence artifact integrity. The launcher does not establish application response or fault absence through metadata. The approved S1 live preflight makes those checks after authorization.
+
+## Operator launcher for one S2 C rehearsal
+
+Use the same comparison exports, canonical provenance recipe and clean WSL checkout as for S1. Select a new session ID, such as `d3-s2-c`, distinct from `d2-first`. Set `APPROVED_REVISION` to the full reviewed commit containing the launcher.
+
+**Future read-only check (NOT EXECUTED during implementation)**
+
+```sh
+node tools/experiments/run-s2-rehearsal.mjs check \
+  --session d3-s2-c --git-revision "$APPROVED_REVISION"
+```
+
+Review the one-arm `S2 / C` manifest and its `manifest.frozen.environmentFingerprint`. The check only reads source and comparison metadata and creates no session or evidence.
+
+**Future execution, after separate S2 C authorization**
+
+```sh
+node tools/experiments/run-s2-rehearsal.mjs execute \
+  --session d3-s2-c --git-revision "$APPROVED_REVISION" \
+  --fingerprint "$REVIEWED_FINGERPRINT" --authorize-s2-c
+```
+
+Use the reviewed fingerprint from the same session's check. Execute requires candidate Docker exec, Driver V1 IPC and the inherited routing lock. It reobserves the environment before initialization and at WP4 admission. An existing session requires offline inspection and any applicable authorized reconciliation.
+
+Review `summary.json`, `events.jsonl` and `classifier.json` under the session's `rehearsal-evidence/` directory. Check the three preparation intervals, the alert's source samples, the actual alert-to-restore interval, cutoff and follow-up attribution, and verified stable reset with the fault flag absent. `collection_complete` indicates safe completion of the assigned slot. Use the evidence to assess validity and workflow outcome separately.

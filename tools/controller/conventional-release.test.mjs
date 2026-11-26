@@ -7,6 +7,7 @@ import {
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 const stable = 'location / {\n    proxy_pass http://app:3000;\n}\n';
 const candidate = stable.replace('app:3000', 'candidate:3000');
@@ -78,6 +79,11 @@ function fixture(t) {
 
   return {
     root,
+    readState: async () => {
+      const { readRoutingState } = await import(pathToFileURL(join(root, 'tools/controller/deployment-state.mjs')).href);
+      return readRoutingState();
+    },
+    writeState: contents => writeFileSync(statePath, contents),
     writeConfig: contents => writeFileSync(config, contents),
     config: () => readFileSync(config, 'utf8'),
     calls: () => {
@@ -103,7 +109,7 @@ function fixture(t) {
   };
 }
 
-test('switches after health-only probes, restores the saved route, and permits the next switch', t => {
+test('switches after health-only probes, restores the saved route, and permits the next switch', async t => {
   const app = fixture(t);
   const switched = app.run(0, 'switch');
   const id = switched.deployment_id;
@@ -114,11 +120,35 @@ test('switches after health-only probes, restores the saved route, and permits t
 
   assert.equal(app.run(0, 'restore', id).status, 'RESTORED');
   assert.deepEqual(app.state(), [null, null]);
+  const restored = await app.readState();
+  assert.equal(restored.deployment_id, null);
+  assert.equal(restored.pending_deployment_id, null);
   assert.equal(app.manifest(id).status, 'CONVENTIONAL_RESTORED');
   assert.equal(app.config(), stable);
   assert.equal(readFileSync(join(app.root, 'probe-requests.txt'), 'utf8'), '/health\n/ready\n');
   assert.deepEqual(app.calls().map(args => args[0]), ['app', 'nginx', 'nginx', 'nginx', 'nginx']);
   assert.equal(app.run(0, 'switch').status, 'SWITCHED');
+});
+
+test('shared reader accepts explicit clear, active and pending records and rejects malformed state', async t => {
+  const app = fixture(t);
+  const id = '3936d450-fc98-473f-9e49-4843d959a26c';
+  for (const [active, pending] of [[null, null], [id, null], [null, id]]) {
+    const state = { deployment_id: active, pending_deployment_id: pending };
+    app.writeState(JSON.stringify(state));
+    assert.deepEqual(await app.readState(), state);
+  }
+  for (const contents of [
+    'null', '[]', '"state"', '{}', '{"deployment_id":null}', '{"pending_deployment_id":null}',
+    '{"deployment_id":"invalid","pending_deployment_id":null}',
+    '{"deployment_id":null,"pending_deployment_id":0}',
+    JSON.stringify({ deployment_id: id, pending_deployment_id: id })
+  ]) {
+    app.writeState(contents);
+    await assert.rejects(app.readState(), /Invalid active-deployment record/);
+  }
+  app.writeState('{');
+  await assert.rejects(app.readState(), SyntaxError);
 });
 
 test('rejects an unready candidate before changing configuration or claiming the route', t => {

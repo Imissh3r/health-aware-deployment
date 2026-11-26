@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { launchS1Rehearsal, observeRehearsalEnvironment } from './run-s1-rehearsal.mjs';
+import { launchS2Rehearsal } from './run-s2-rehearsal.mjs';
 
 const project = 'health-aware-workflow-comparison';
 const network = project + '_default';
@@ -168,3 +172,101 @@ test('launcher preserves the coordinator interruption result without retrying', 
   assert.equal(attempts, 1);
   assert.equal(outcome.status, 'interrupted_or_unresolved');
 });
+
+test('S2 check uses the same independently observed provenance as S1 and plans only S2 C', async t => {
+  const f = await fixture(t);
+  const never = () => assert.fail('Check attempted a collection operation');
+  const options = { ...f, initialize: never, open: never };
+  const s1 = await launchS1Rehearsal(f.request, options);
+  const request = { ...f.request, sessionId: 'fixture-s2' };
+  const s2 = await launchS2Rehearsal(request, options);
+  assert.equal(s2.action, 'check');
+  assert.deepEqual(s2.facts, s1.facts);
+  assert.deepEqual(s2.manifest, { ...s1.manifest, sessionId: request.sessionId, arms: [{
+    scenario: 'S2', arm: 'C', position: 1, trialId: 'rehearsal-fixture-s2-1-S2-C',
+    driverRunId: 'rehearsal-fixture-s2-1-S2-C-driver'
+  }] });
+  assert.deepEqual(await readdir(join(f.root, 'experiments/results')), []);
+  assert.ok(!f.calls.some(args => args.includes('exec') || args.includes('up')));
+});
+
+test('S2 rejects missing authorization, unrelated CLI flags and invalid session or revision', async t => {
+  const never = () => assert.fail('Invalid request reached observation');
+  const options = { observe: never, initialize: never, open: never };
+  const request = { action: 'execute', sessionId: 'fixture-s2', gitRevision, fingerprint: 'f'.repeat(64) };
+  await assert.rejects(launchS2Rehearsal(request, options), /authorize-s2-c/);
+  const authorized = { ...request, authorizeS2C: true };
+  await assert.rejects(launchS2Rehearsal({ ...authorized, fingerprint: undefined }, options), /reviewed --fingerprint/);
+  await assert.rejects(launchS2Rehearsal({ ...authorized, sessionId: 'd2-first' }, options), /new S2 rehearsal session/);
+  await assert.rejects(launchS2Rehearsal({ ...authorized, sessionId: undefined }, options), /session ID/);
+  await assert.rejects(launchS2Rehearsal({ ...authorized, gitRevision: 'abcdef0' }, options), /full expected Git revision/);
+  await assert.rejects(launchS2Rehearsal({ ...authorized, action: 'check' }, options), /authorize-s2-c/);
+  const cli = fileURLToPath(new URL('./run-s2-rehearsal.mjs', import.meta.url));
+  await assert.rejects(promisify(execFile)(process.execPath, [cli, 'check', '--authorize-s1-h']), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /Unknown option.*authorize-s1-h/);
+    return true;
+  });
+});
+
+test('S2 execute rejects drift before initialization and independently checks admission drift', async t => {
+  const f = await fixture(t);
+  const request = { ...f.request, sessionId: 'fixture-s2' };
+  const checked = await launchS2Rehearsal(request, f);
+  const execute = { ...request, action: 'execute', authorizeS2C: true,
+    fingerprint: checked.manifest.frozen.environmentFingerprint };
+  const changeImage = digit => { f.meta.containers[0].Image = 'sha256:' + digit.repeat(64); };
+  changeImage('e');
+  await assert.rejects(launchS2Rehearsal(execute, {
+    ...f, initialize: () => assert.fail('Drifted environment initialized a session')
+  }), /reviewed check fingerprint/);
+  assert.deepEqual(await readdir(join(f.root, 'experiments/results')), []);
+  changeImage('1');
+  let observations = 0;
+  let calls = 0;
+  const result = await launchS2Rehearsal(execute, {
+    ...f,
+    observe: async () => { observations++; return f.observe(); },
+    open(directory, { expectedMode, verifyEnvironment }) {
+      assert.equal(expectedMode, 'rehearsal');
+      return {
+        async runNext() {
+          calls++;
+          const { mode, manifest } = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8'));
+          assert.equal(mode, 'rehearsal');
+          assert.deepEqual(manifest, checked.manifest);
+          const expected = { gitRevision, frozen: manifest.frozen };
+          assert.deepEqual(await verifyEnvironment(expected), expected);
+          changeImage('e');
+          await assert.rejects(verifyEnvironment(expected), /Environment changed before trial admission/);
+          return { type: 'preflight_blocked' };
+        },
+        inspect: () => ({ status: 'preflight_blocked' })
+      };
+    }
+  });
+  assert.equal(calls, 1);
+  assert.equal(observations, 3);
+  assert.equal(result.status, 'preflight_blocked');
+  await assert.rejects(launchS2Rehearsal(request, f), /already exists/);
+  await assert.rejects(launchS2Rehearsal(execute, f), /already exists/);
+});
+
+for (const [event, status] of [['interrupted', 'interrupted_or_unresolved'], ['outcome', 'reset_blocked']]) {
+  test('S2 preserves ' + status + ' without retrying', async t => {
+    const f = await fixture(t);
+    const request = { ...f.request, sessionId: 'fixture-s2' };
+    const checked = await launchS2Rehearsal(request, f);
+    let calls = 0;
+    const result = await launchS2Rehearsal({ ...request, action: 'execute', authorizeS2C: true,
+      fingerprint: checked.manifest.frozen.environmentFingerprint }, {
+      ...f, open: () => ({
+        runNext: async () => { calls++; return { type: event }; },
+        inspect: () => ({ status })
+      })
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.event, event);
+    assert.equal(result.status, status);
+  });
+}
