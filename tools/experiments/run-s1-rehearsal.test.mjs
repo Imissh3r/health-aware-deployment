@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { launchS1Rehearsal, observeRehearsalEnvironment } from './run-s1-rehearsal.mjs';
 import { launchS2Rehearsal } from './run-s2-rehearsal.mjs';
+import { launchS2HRehearsal } from './run-s2-h-rehearsal.mjs';
+import { initializeCollection } from './formal-collection.mjs';
 
 const project = 'health-aware-workflow-comparison';
 const network = project + '_default';
@@ -268,5 +270,144 @@ for (const [event, status] of [['interrupted', 'interrupted_or_unresolved'], ['o
     assert.equal(calls, 1);
     assert.equal(result.event, event);
     assert.equal(result.status, status);
+  });
+}
+
+const s2hCheck = { action: 'check', sessionId: 'fixture-s2-h', gitRevision };
+const s2hExecute = { ...s2hCheck, action: 'execute', authorizeS2H: true, fingerprint: 'f'.repeat(64) };
+
+test('S2 H check plans one isolated arm and shares the canonical environment provenance', async t => {
+  const f = await fixture(t);
+  const never = () => assert.fail('Check attempted a collection operation');
+  const options = { ...f, initialize: never, open: never };
+  const s1 = await launchS1Rehearsal(f.request, options);
+  const s2c = await launchS2Rehearsal({ ...s2hCheck, sessionId: 'fixture-s2-c' }, options);
+  const s2h = await launchS2HRehearsal(s2hCheck, options);
+  assert.equal(s2h.action, 'check');
+  assert.equal(s2h.directory, join(f.root, 'experiments/results/rehearsal-fixture-s2-h'));
+  for (const other of [s1, s2c]) {
+    assert.deepEqual(s2h.facts, other.facts);
+    assert.deepEqual(s2h.manifest.frozen, other.manifest.frozen);
+  }
+  assert.deepEqual(s2h.manifest, { ...s1.manifest, sessionId: s2hCheck.sessionId, arms: [{
+    scenario: 'S2', arm: 'H', position: 1, trialId: 'rehearsal-fixture-s2-h-1-S2-H',
+    driverRunId: 'rehearsal-fixture-s2-h-1-S2-H-driver'
+  }] });
+  assert.ok(!JSON.stringify(s2h).includes(secret));
+  assert.deepEqual(await readdir(join(f.root, 'experiments/results')), []);
+  assert.ok(!f.calls.some(args => args.includes('exec') || args.includes('up')));
+});
+
+test('S2 H rejects invalid requests before observing the environment', async () => {
+  const never = () => assert.fail('Invalid request reached observation or collection');
+  const options = { observe: never, initialize: never, open: never };
+  for (const [overrides, reason] of [
+    [{ authorizeS2H: undefined }, /authorize-s2-h/],
+    [{ fingerprint: undefined }, /reviewed --fingerprint/],
+    [{ fingerprint: 'abc' }, /reviewed --fingerprint/],
+    [{ action: 'other' }, /Require an action/],
+    [{ sessionId: '../invalid' }, /session ID/],
+    [{ sessionId: 'd2-first' }, /new S2 rehearsal session/],
+    [{ gitRevision: undefined }, /full expected Git revision/],
+    [{ gitRevision: 'a'.repeat(39) }, /full expected Git revision/],
+    [{ gitRevision: 'z'.repeat(40) }, /full expected Git revision/]
+  ]) {
+    await assert.rejects(launchS2HRehearsal({ ...s2hExecute, ...overrides }, options), reason);
+  }
+  for (const overrides of [{ authorizeS2H: true }, { fingerprint: s2hExecute.fingerprint }, { fingerprint: '' }]) {
+    await assert.rejects(launchS2HRehearsal({ ...s2hCheck, ...overrides }, options), /Check does not accept/);
+  }
+  await assert.rejects(launchS2HRehearsal({ ...s2hCheck, sessionId: 'd2-first' }, options), /new S2 rehearsal session/);
+});
+
+test('launcher CLIs reject authorization flags for other arms and unrelated options', async () => {
+  for (const [launcher, flag] of [
+    ['run-s2-h-rehearsal', '--authorize-s1-h'],
+    ['run-s2-h-rehearsal', '--authorize-s2-c'],
+    ['run-s2-h-rehearsal', '--arm'],
+    ['run-s1-rehearsal', '--authorize-s2-h'],
+    ['run-s2-rehearsal', '--authorize-s2-h']
+  ]) {
+    const cli = fileURLToPath(new URL('./' + launcher + '.mjs', import.meta.url));
+    await assert.rejects(promisify(execFile)(process.execPath, [cli, 'execute', flag]), error => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /Unknown option/);
+      assert.ok(error.stderr.includes(flag));
+      return true;
+    });
+  }
+});
+
+test('S2 H rejects stale environment or revision before opening a session', async t => {
+  const f = await fixture(t);
+  const checked = await launchS2HRehearsal(s2hCheck, f);
+  const request = { ...s2hExecute, fingerprint: checked.manifest.frozen.environmentFingerprint };
+  const never = () => assert.fail('Drifted environment reached the collection');
+  const options = { ...f, initialize: never, open: never };
+  f.meta.containers[0].Image = 'sha256:' + 'e'.repeat(64);
+  await assert.rejects(launchS2HRehearsal(request, options), /reviewed check fingerprint/);
+  f.meta.containers[0].Image = 'sha256:' + '1'.repeat(64);
+  f.meta.gitRevision = 'b'.repeat(40);
+  await assert.rejects(launchS2HRehearsal(request, options), /expected revision/);
+  assert.deepEqual(await readdir(join(f.root, 'experiments/results')), []);
+});
+
+for (const [event, status] of [
+  ['outcome', 'collection_complete'],
+  ['preflight_blocked', 'preflight_blocked'],
+  ['interrupted', 'interrupted_or_unresolved'],
+  ['outcome', 'reset_blocked']
+]) {
+  test('S2 H preserves ' + status + ' after one rehearsal dispatch attempt', async t => {
+    const f = await fixture(t);
+    const checked = await launchS2HRehearsal(s2hCheck, f);
+    const request = { ...s2hExecute, fingerprint: checked.manifest.frozen.environmentFingerprint };
+    const calls = [];
+    let armRuns = 0;
+    const result = await launchS2HRehearsal(request, {
+      ...f,
+      observe() {
+        calls.push('observe');
+        return f.observe();
+      },
+      initialize(directory, manifest, options) {
+        calls.push('initialize');
+        assert.deepEqual(manifest, checked.manifest);
+        assert.deepEqual(options, { mode: 'rehearsal' });
+        return initializeCollection(directory, manifest, options);
+      },
+      open(directory, { expectedMode, verifyEnvironment }) {
+        assert.equal(directory, checked.directory);
+        assert.equal(expectedMode, 'rehearsal');
+        return {
+          async runNext() {
+            calls.push('runNext');
+            const { mode, manifest } = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8'));
+            assert.equal(mode, 'rehearsal');
+            const expected = { gitRevision, frozen: manifest.frozen };
+            if (event === 'preflight_blocked') {
+              f.meta.containers[0].Image = 'sha256:' + 'e'.repeat(64);
+              await assert.rejects(verifyEnvironment(expected), /Environment changed before trial admission/);
+              return { type: event };
+            }
+            assert.deepEqual(await verifyEnvironment(expected), expected);
+            armRuns++;
+            return { type: event };
+          },
+          inspect: () => ({ status })
+        };
+      }
+    });
+    assert.deepEqual(calls, ['observe', 'initialize', 'runNext', 'observe']);
+    assert.equal(armRuns, event === 'preflight_blocked' ? 0 : 1);
+    assert.deepEqual(result, { action: 'execute', directory: checked.directory,
+      trialId: checked.manifest.arms[0].trialId, event, status });
+    for (const file of ['comparison-compose.redacted.json', 'rehearsal-preflight.json', 'manifest.json']) {
+      assert.ok(!(await readFile(join(result.directory, file), 'utf8')).includes(secret));
+    }
+    const never = () => assert.fail('Existing session reached observation or collection');
+    const options = { ...f, observe: never, initialize: never, open: never };
+    await assert.rejects(launchS2HRehearsal(s2hCheck, options), /already exists/);
+    await assert.rejects(launchS2HRehearsal(request, options), /already exists/);
   });
 }

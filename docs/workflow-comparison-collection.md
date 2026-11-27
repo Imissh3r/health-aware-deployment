@@ -111,3 +111,41 @@ node tools/experiments/run-s2-rehearsal.mjs execute \
 Use the reviewed fingerprint from the same session's check. Execute requires candidate Docker exec, Driver V1 IPC and the inherited routing lock. It reobserves the environment before initialization and at WP4 admission. An existing session requires offline inspection and any applicable authorized reconciliation.
 
 Review `summary.json`, `events.jsonl` and `classifier.json` under the session's `rehearsal-evidence/` directory. Check the three preparation intervals, the alert's source samples, the actual alert-to-restore interval, cutoff and follow-up attribution, and verified stable reset with the fault flag absent. `collection_complete` indicates safe completion of the assigned slot. Use the evidence to assess validity and workflow outcome separately.
+
+## Operator launcher for one S2 H rehearsal
+
+The dedicated launcher fixes the assignment to one S2 H arm. Use the comparison-stack exports and canonical provenance recipe above on the reviewed clean `workflow-comparison` checkout. Confirm that the proposed session `d4-s2-h` is unused and that `experiments/results/rehearsal-d4-s2-h` is absent. Set `APPROVED_REVISION` to the full reviewed revision containing the S2 H launcher.
+
+**Future read-only metadata check**
+
+```bash
+node tools/experiments/run-s2-h-rehearsal.mjs check \
+  --session d4-s2-h \
+  --git-revision "$APPROVED_REVISION"
+```
+
+Review the fixed S2 H manifest and `manifest.frozen.environmentFingerprint` for the actual approved source revision and observed environment. Use that reviewed fingerprint for execution. The previous S2 C fingerprint requires a fresh check and review for this revision and environment.
+
+**Future live execution, after separate S2 H authorization**
+
+```bash
+node tools/experiments/run-s2-h-rehearsal.mjs execute \
+  --session d4-s2-h \
+  --git-revision "$APPROVED_REVISION" \
+  --fingerprint "$REVIEWED_FINGERPRINT" \
+  --authorize-s2-h
+```
+
+Execution uses the shared independent environment observations before initialization and at WP4 admission. It initializes a fresh rehearsal session, publishes create-once provenance artifacts and attempts one arm. Blocked or interrupted sessions require separate review. The launcher refuses to reopen an existing session.
+
+Review the manifest, provenance and ledger alongside `summary.json`, `events.jsonl`, `classifier.json`, controller output and the Driver V1 files under `rehearsal-evidence/`. Check the following evidence.
+
+- Stable preflight with the candidate fault flag absent, prospective Driver V1 clock alignment, and completion of the five-second warm-up before fault activation.
+- Candidate-only fault write and independent direct observations of workload HTTP 500/version 2.0.0 with HTTP 200 from health and readiness.
+- All three preparation intervals (acknowledgment to confirmation, confirmation to deployment, and acknowledgment to deployment) and the five-second confirmation-to-deployment tolerance.
+- Actual health-aware workload validation and controller outcome, sampled public stable continuity, and public candidate exposure accounting.
+- Successful prevention and recovery inapplicability when supported by the evidence. If unexpected promotion or rollback occurs, retain the outcome and review routing ownership, monitor admission and settlement, and rollback attribution.
+- Complete primary request accounting and observed natural follow-up through Driver completion.
+- Explicit cleanup attribution, confirmed fault absence, and verified stable reset.
+
+Successful prevention is the expected workflow outcome. Preserve unfavorable outcomes and assess each on its evidence. `collection_complete` describes safe completion of the assigned slot. Assess experimental validity, workflow outcome and measurement completeness separately.
