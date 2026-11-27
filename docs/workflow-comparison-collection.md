@@ -149,3 +149,95 @@ Review the manifest, provenance and ledger alongside `summary.json`, `events.jso
 - Explicit cleanup attribution, confirmed fault absence, and verified stable reset.
 
 Successful prevention is the expected workflow outcome. Preserve unfavorable outcomes and assess each on its evidence. `collection_complete` describes safe completion of the assigned slot. Assess experimental validity, workflow outcome and measurement completeness separately.
+
+## Prerequisites for the remaining single-arm launchers
+
+Use the comparison-stack exports and canonical provenance recipe above. Run the future metadata check from the clean reviewed checkout. Set `APPROVED_REVISION` to the full reviewed commit containing the launcher. Confirm that the proposed session and its `experiments/results/rehearsal-<session>` directory are unused. Review the returned fixed assignment and set `REVIEWED_FINGERPRINT` to the fingerprint observed for that approved revision and environment.
+
+Each future execution requires separate arm-specific authorization and successful prerequisite verification. The shared launcher independently observes the environment before initialization and again at WP4 admission. It publishes create-once rehearsal provenance and calls WP4 once. Preserve adverse outcomes and stage failures. Assess the workflow outcome, experimental validity and measurement completeness separately from safe slot completion.
+
+Review the manifest, provenance snapshots and ledger with the trial summary, events, classifier, controller logs and Driver V1 artifacts. Record missing or incomplete evidence for the affected measures.
+
+## Operator launcher for one S1 C rehearsal
+
+**Future read-only metadata check**
+
+```bash
+node tools/experiments/run-s1-c-rehearsal.mjs check \
+  --session d7-s1-c \
+  --git-revision "$APPROVED_REVISION"
+```
+
+**Future live execution, after separate S1 C authorization**
+
+```bash
+node tools/experiments/run-s1-c-rehearsal.mjs execute \
+  --session d7-s1-c \
+  --git-revision "$APPROVED_REVISION" \
+  --fingerprint "$REVIEWED_FINGERPRINT" \
+  --authorize-s1-c
+```
+
+Review this arm's acceptance evidence.
+
+- Stable preflight, prospective Driver V1 clock alignment, completed warm-up and sufficient primary horizon.
+- Actual conventional health and readiness validation, switch outcome and candidate-version client responses.
+- Earliest certifiable sustained candidate-service milestone, including deployment-overhead applicability and clock bounds.
+- Primary accounting and natural follow-up, with recovery metrics marked inapplicable where supported.
+- Explicit post-observation cleanup restoration and verified stable reset.
+
+## Operator launcher for one S3 H rehearsal
+
+**Future read-only metadata check**
+
+```bash
+node tools/experiments/run-s3-h-rehearsal.mjs check \
+  --session d7-s3-h \
+  --git-revision "$APPROVED_REVISION"
+```
+
+**Future live execution, after separate S3 H authorization**
+
+```bash
+node tools/experiments/run-s3-h-rehearsal.mjs execute \
+  --session d7-s3-h \
+  --git-revision "$APPROVED_REVISION" \
+  --fingerprint "$REVIEWED_FINGERPRINT" \
+  --authorize-s3-h
+```
+
+Review this arm's acceptance evidence.
+
+- Initial health-aware rollout outcome, independent candidate verification, the required settling interval and prospective horizon checks.
+- Candidate-only fault activation and the fault-write origin evidence, including acknowledgment or uncertainty.
+- Actual detection timing, lock-held actionable confirmation and owned automatic rollback when observed.
+- Client exposure, failed requests, sampled disruption, the earliest certifiable recovery milestone and separate primary and supplementary recovery classifications.
+- Full Driver and observer lifecycle, settled operations, clear attribution of workflow recovery and cleanup, explicit fault clearance and verified stable reset.
+
+## Operator launcher for one S3 C rehearsal
+
+**Future read-only metadata check**
+
+```bash
+node tools/experiments/run-s3-c-rehearsal.mjs check \
+  --session d7-s3-c \
+  --git-revision "$APPROVED_REVISION"
+```
+
+**Future live execution, after separate S3 C authorization**
+
+```bash
+node tools/experiments/run-s3-c-rehearsal.mjs execute \
+  --session d7-s3-c \
+  --git-revision "$APPROVED_REVISION" \
+  --fingerprint "$REVIEWED_FINGERPRINT" \
+  --authorize-s3-c
+```
+
+Review this arm's acceptance evidence.
+
+- Initial conventional rollout outcome, independent candidate verification, the required settling interval and prospective horizon checks.
+- Candidate-only fault activation and the fault-write origin evidence, including acknowledgment or uncertainty.
+- Actual detection timing, qualifying alert samples, the scripted operator delay and owned conventional restoration when observed.
+- Client exposure, failed requests, sampled disruption, the earliest certifiable recovery milestone and separate primary and supplementary recovery classifications.
+- Full Driver and observer lifecycle, settled operations, clear attribution of workflow recovery and cleanup, explicit fault clearance and verified stable reset.

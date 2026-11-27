@@ -9,6 +9,9 @@ import { promisify } from 'node:util';
 import { launchS1Rehearsal, observeRehearsalEnvironment } from './run-s1-rehearsal.mjs';
 import { launchS2Rehearsal } from './run-s2-rehearsal.mjs';
 import { launchS2HRehearsal } from './run-s2-h-rehearsal.mjs';
+import { launchS1CRehearsal } from './run-s1-c-rehearsal.mjs';
+import { launchS3HRehearsal } from './run-s3-h-rehearsal.mjs';
+import { launchS3CRehearsal } from './run-s3-c-rehearsal.mjs';
 import { initializeCollection } from './formal-collection.mjs';
 
 const project = 'health-aware-workflow-comparison';
@@ -411,3 +414,153 @@ for (const [event, status] of [
     await assert.rejects(launchS2HRehearsal(request, options), /already exists/);
   });
 }
+
+const remainingLaunchers = [
+  ['S1', 'C', launchS1CRehearsal],
+  ['S3', 'H', launchS3HRehearsal],
+  ['S3', 'C', launchS3CRehearsal]
+];
+
+for (const [scenario, arm, launch] of remainingLaunchers) {
+  const assignment = scenario + arm;
+  const authorization = 'authorize' + assignment;
+  const sessionId = 'fixture-' + assignment.toLowerCase();
+  const check = { action: 'check', sessionId, gitRevision };
+  const trialId = `rehearsal-${sessionId}-1-${scenario}-${arm}`;
+  const execute = { ...check, action: 'execute', [authorization]: true, fingerprint: 'f'.repeat(64) };
+
+  test(assignment + ' check plans one fixed arm with shared provenance and no collection operations', async t => {
+    const f = await fixture(t);
+    const never = () => assert.fail('Check reached collection operations');
+    const options = { ...f, initialize: never, open: never };
+    const reference = await launchS2HRehearsal(s2hCheck, options);
+    const result = await launch(check, options);
+    assert.equal(result.action, 'check');
+    assert.equal(result.directory, join(f.root, 'experiments/results', 'rehearsal-' + sessionId));
+    assert.deepEqual(result.facts, reference.facts);
+    assert.deepEqual(result.manifest, { ...reference.manifest, sessionId,
+      arms: [{ scenario, arm, position: 1, trialId, driverRunId: trialId + '-driver' }]
+    });
+    assert.ok(!JSON.stringify(result).includes(secret));
+    assert.deepEqual(await readdir(join(f.root, 'experiments/results')), []);
+    assert.ok(!f.calls.some(args => args.includes('exec') || args.includes('up')));
+  });
+
+  test(assignment + ' rejects invalid requests before observation', async () => {
+    const never = () => assert.fail('Invalid request reached observation or collection');
+    const options = { observe: never, initialize: never, open: never };
+    for (const [overrides, reason] of [
+      [{ [authorization]: undefined }, /authorize-/],
+      [{ fingerprint: undefined }, /reviewed --fingerprint/],
+      [{ fingerprint: 'invalid' }, /reviewed --fingerprint/],
+      [{ gitRevision: 'a'.repeat(39) }, /full expected Git revision/],
+      [{ gitRevision: 'z'.repeat(40) }, /full expected Git revision/],
+      [{ sessionId: '../invalid' }, /session ID/],
+      [{ sessionId: 'd2-first' }, /new S[13] rehearsal session/],
+      [{ action: 'retry' }, /Require an action/]
+    ]) {
+      await assert.rejects(launch({ ...execute, ...overrides }, options), reason);
+    }
+    for (const overrides of [{ [authorization]: true }, { fingerprint: execute.fingerprint }, { fingerprint: '' }]) {
+      await assert.rejects(launch({ ...check, ...overrides }, options), /Check does not accept/);
+    }
+    await assert.rejects(launch({ ...check, sessionId: 'd2-first' }, options), /new S[13] rehearsal session/);
+  });
+
+  test(assignment + ' rejects fingerprint and revision drift before initialization', async t => {
+    const f = await fixture(t);
+    const plan = await launch(check, f);
+    const request = { ...execute, fingerprint: plan.manifest.frozen.environmentFingerprint };
+    const never = () => assert.fail('Drifted environment reached collection operations');
+    const options = { ...f, initialize: never, open: never };
+    f.meta.containers[0].Image = 'sha256:' + 'e'.repeat(64);
+    await assert.rejects(launch(request, options), /reviewed check fingerprint/);
+    f.meta.containers[0].Image = 'sha256:' + '1'.repeat(64);
+    f.meta.gitRevision = 'b'.repeat(40);
+    await assert.rejects(launch(request, options), /expected revision/);
+    assert.deepEqual(await readdir(join(f.root, 'experiments/results')), []);
+  });
+
+  for (const [event, status] of [
+    ['outcome', 'collection_complete'],
+    ['preflight_blocked', 'preflight_blocked'],
+    ['interrupted', 'interrupted_or_unresolved'],
+    ['outcome', 'reset_blocked']
+  ]) {
+    test(assignment + ' preserves ' + status + ' after exactly one dispatch attempt', async t => {
+      const f = await fixture(t);
+      const plan = await launch(check, f);
+      const request = { ...execute, fingerprint: plan.manifest.frozen.environmentFingerprint };
+      const calls = [];
+      let armRuns = 0;
+      const result = await launch(request, {
+        ...f,
+        observe() {
+          calls.push('observe');
+          return f.observe();
+        },
+        initialize(directory, manifest, options) {
+          calls.push('initialize');
+          assert.equal(directory, plan.directory);
+          assert.deepEqual(manifest, plan.manifest);
+          assert.deepEqual(options, { mode: 'rehearsal' });
+          return initializeCollection(directory, manifest, options);
+        },
+        open(directory, { expectedMode, verifyEnvironment }) {
+          assert.equal(directory, plan.directory);
+          assert.equal(expectedMode, 'rehearsal');
+          return {
+            async runNext() {
+              calls.push('runNext');
+              const { mode, manifest } = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8'));
+              assert.equal(mode, 'rehearsal');
+              assert.deepEqual(manifest, plan.manifest);
+              const expected = { gitRevision, frozen: manifest.frozen };
+              if (event === 'preflight_blocked') {
+                f.meta.containers[0].Image = 'sha256:' + 'e'.repeat(64);
+                await assert.rejects(verifyEnvironment(expected), /Environment changed before trial admission/);
+                return { type: event };
+              }
+              assert.deepEqual(await verifyEnvironment(expected), expected);
+              armRuns++;
+              return { type: event };
+            },
+            inspect: () => ({ status })
+          };
+        }
+      });
+      assert.deepEqual(calls, ['observe', 'initialize', 'runNext', 'observe']);
+      assert.equal(armRuns, event === 'preflight_blocked' ? 0 : 1);
+      assert.deepEqual(result, { action: 'execute', directory: plan.directory, trialId, event, status });
+      for (const file of ['comparison-compose.redacted.json', 'rehearsal-preflight.json', 'manifest.json']) {
+        assert.ok(!(await readFile(join(result.directory, file), 'utf8')).includes(secret));
+      }
+      const never = () => assert.fail('Existing session reached observation or collection');
+      const options = { ...f, observe: never, initialize: never, open: never };
+      await assert.rejects(launch(check, options), /already exists/);
+      await assert.rejects(launch(request, options), /already exists/);
+    });
+  }
+}
+
+test('all six rehearsal CLIs reject authorization for every other arm', async () => {
+  const entries = [
+    ['run-s1-rehearsal', 's1-h'], ['run-s2-rehearsal', 's2-c'], ['run-s2-h-rehearsal', 's2-h'],
+    ['run-s1-c-rehearsal', 's1-c'], ['run-s3-h-rehearsal', 's3-h'], ['run-s3-c-rehearsal', 's3-c']
+  ];
+  const exec = promisify(execFile);
+  for (const [launcher, own] of entries) {
+    const cli = fileURLToPath(new URL('./' + launcher + '.mjs', import.meta.url));
+    const flags = entries.filter(([, assignment]) => assignment !== own)
+      .map(([, assignment]) => '--authorize-' + assignment);
+    if (['s1-c', 's3-h', 's3-c'].includes(own)) flags.push('--scenario', '--arm', '--unrelated');
+    for (const flag of flags) {
+      await assert.rejects(exec(process.execPath, [cli, 'execute', flag]), error => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, /Unknown option/);
+        assert.ok(error.stderr.includes(flag));
+        return true;
+      });
+    }
+  }
+});
