@@ -172,6 +172,104 @@ function verifyEventSources(index, issue) {
   }
 }
 
+// The S3 runner publishes exactly these records when its initial preflight throws.
+// Any additional record needs its ordinary artifact checks, even without startup IPC.
+function preDriverFailure(trial, summary, classifier, events, paths) {
+  if (trial.scenario !== 'S3' || trial.terminal?.type !== 'outcome' ||
+      trial.terminal.startedAt !== trial.start.sequence || events.length !== 5) return false;
+  const [start, failure, stage, settlement, clock] = events;
+  const execution = summary?.execution;
+  const input = classifier.inputs;
+  const result = classifier.result;
+  return summary?.validity?.status === 'invalid' && summary.stage === 'STAGE_NOT_REACHED' &&
+    summary.fault_stage_reason === 'environment_failure' && summary.workflow?.deployment === 'NOT_INVOKED' &&
+    summary.deployment_invocation === null && summary.origin == null && summary.fault_write_started == null &&
+    summary.preparation?.status === 'stage_not_reached' && summary.preparation.invocation === null &&
+    summary.preparation.acknowledgment === null && summary.workflow.restore === null &&
+    summary.workflow.restore_outcome == null && summary.workflow.alert == null &&
+    summary.workflow.locked_confirmation == null && summary.workflow.monitor_execution == null &&
+    summary.reset?.status === 'unverified' && summary.nextArmAllowed === false &&
+    execution?.status === 'incomplete' && execution.driver === null && execution.deployment === null &&
+    execution.operations_settled === true && equal(execution.error, failure) &&
+    start.event === 'trial_started' && failure.event === 'runner_error' && failure.stage === 'PREFLIGHT' &&
+    typeof failure.reason === 'string' && failure.reason.length > 0 &&
+    stage.event === 'fault_stage_not_reached' && stage.reason === summary.fault_stage_reason &&
+    settlement.event === 'operations_settlement' && settlement.settled === true &&
+    clock.event === 'driver_clock_reconciliation' && clock.passed === false &&
+    events.every((event, i) => i === 0 || BigInt(event.host_monotonic_ns) >= BigInt(events[i - 1].host_monotonic_ns)) &&
+    input?.arm === trial.arm && input.scenario === trial.scenario && input.expectedTargetUrl === start.frozen.proxyUrl &&
+    input.origin == null && input.deployment == null && input.faultWriteStarted == null && input.restore == null &&
+    input.intervention == null && input.externalVerification == null && input.prevention?.rejected == null &&
+    input.prevention?.stableContinuity == null && input.exposureConfirmed === false &&
+    result?.scenario === trial.scenario && result.arm === trial.arm && result.runId === null && result.trace?.clock === null &&
+    result.requestIntegrity?.status === 'unavailable' && result.accounting?.completeness === 'insufficient' &&
+    !result.accounting.counts && equal(summary.workflow.recovery, {
+      primary: result.recovery?.primary, late: result.recovery?.late
+    }) && result.recovery?.primary?.status === 'insufficient_evidence' &&
+    result.recovery.primary.milestone === null && result.recovery.late?.milestone === null &&
+    paths.every(([key, path]) => {
+      const ref = classifier.files?.[key];
+      return ref?.path === path && ref.sha256 === null && typeof ref.error === 'string' && ref.error.startsWith('ENOENT:');
+    });
+}
+
+const rollbackOutcomes = new Set(['ROLLED_BACK', 'ROLLBACK_FAILED', 'FINALIZATION_FAILED']);
+
+function supportingSources(trial, workflow, index, issue) {
+  const events = [...index.values()];
+  const alert = workflow.alert;
+  const locked = workflow.locked_confirmation ?? (trial.scenario === 'S2' ? workflow.restore : null);
+  const detection = trial.arm === 'H' ? locked : alert;
+  if (detection && (trial.arm === 'C' ? detection.event !== 'external_alert'
+    : !['monitor_locked_confirmation', 'automatic_restore_started'].includes(detection.event))) {
+    issue('inconsistent', 'supporting_detection_source_conflict');
+  }
+  if (workflow.detection?.event_id != null && workflow.detection.event_id !== detection?.id) {
+    issue('inconsistent', 'supporting_detection_source_conflict');
+  }
+  if (alert && ((alert.source_sample_id != null && alert.source_sample_id !== alert.source_sample_ids?.at(-1)) ||
+      (alert.recorded_monotonic_ns != null && (!trialStamp.test(alert.recorded_monotonic_ns) ||
+       BigInt(alert.recorded_monotonic_ns) < BigInt(alert.host_monotonic_ns))))) {
+    issue('inconsistent', 'supporting_alert_source_conflict');
+  }
+  if (trial.arm === 'C') {
+    const returned = workflow.restore_outcome;
+    const deployment = events.find(event => event.event === 'deployment_returned')?.outcome;
+    const owner = deployment?.status === 'SWITCHED' ? deployment.deployment_id : null;
+    const wrongOwner = events.some(event => event.event === 'operator_restore_invoked' &&
+      (typeof owner !== 'string' || owner.trim() === '' || event.deployment_id !== owner));
+    if (wrongOwner || (returned?.outcome && (returned.event !== 'operator_restore_returned' ||
+        workflow.restore?.event !== 'operator_restore_invoked' || returned.action_id !== workflow.restore.id ||
+        (returned.outcome.deployment_id != null && returned.outcome.deployment_id !== workflow.restore.deployment_id) ||
+        BigInt(returned.host_monotonic_ns) < BigInt(workflow.restore.host_monotonic_ns)))) {
+      issue('inconsistent', 'supporting_restore_source_conflict');
+    }
+    return { detection, receiptNs: alert?.recorded_monotonic_ns ?? null, returned };
+  }
+
+  const reports = events.filter(event => event.event === 'monitor_report');
+  const declared = trial.scenario === 'S1' ? workflow.monitor_outcomes : workflow.monitor_reports;
+  const expected = trial.scenario === 'S1' ? reports.map(event => ({ id: event.id, status: event.outcome?.status })) : reports;
+  const monitor = events.find(event => event.event === 'monitor_invoked');
+  const owner = events.find(event => event.event === 'deployment_returned')?.outcome?.deployment_id;
+  const worker = events.filter(event => event.event === 'monitor_worker_status').at(-1);
+  if (!equal(declared ?? [], expected) || reports.some(event =>
+    !owner || monitor?.deployment_id !== owner || event.outcome?.deployment_id !== owner ||
+    typeof event.outcome?.status !== 'string' || BigInt(event.host_monotonic_ns) < BigInt(monitor.host_monotonic_ns) ||
+    (rollbackOutcomes.has(event.outcome.status) && workflow.restore &&
+      (workflow.restore.deployment_id !== owner ||
+       BigInt(event.host_monotonic_ns) < BigInt(workflow.restore.host_monotonic_ns))))) {
+    issue('inconsistent', 'supporting_monitor_source_conflict');
+  }
+  if ((worker && (!monitor || monitor.deployment_id !== owner ||
+      BigInt(worker.host_monotonic_ns) < BigInt(monitor.host_monotonic_ns))) ||
+      (workflow.monitor_status && !equal(workflow.monitor_status, worker))) {
+    issue('inconsistent', 'supporting_monitor_termination_conflict');
+  }
+  return { detection, receiptNs: index.get(detection?.source_event_id)?.host_monotonic_ns ?? null,
+    reports, worker, monitor };
+}
+
 function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
   const artifacts = [];
   const issues = [];
@@ -211,7 +309,7 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
       summary.workflow?.restore, summary.workflow?.restore_outcome, summary.observer?.stable_verification,
       summary.observer?.verification, summary.preparation?.acknowledgment, summary.preparation?.confirmation,
       summary.deployment_invocation, summary.fault_write_started, summary.candidate_verified,
-      summary.workflow?.locked_confirmation, summary.workflow?.third_failure]) reference(event, 'summary_event_conflict');
+      summary.workflow?.locked_confirmation, summary.workflow?.third_failure, summary.execution?.error]) reference(event, 'summary_event_conflict');
     verifyEventSources(eventIndex, issue);
     const deployment = [...eventIndex.values()].find(event => event.event === 'deployment_returned');
     if (deployment) {
@@ -255,11 +353,15 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
   let result;
   let clockVerified = false;
   let earlyCleanup = false;
+  let driverNotProduced = false;
+  const trialFiles = entry(root, prefix)?.isDirectory() ? readdirSync(join(root, prefix)).sort() : [];
+  const sources = records && summary?.workflow && supportingSources(trial, summary.workflow, eventIndex, issue);
   if (classifier) {
-    const paths = [['run', 'run.json'], ['requests', 'requests.csv']];
+    const paths = [['run', join(trial.driverRunId, 'run.json')], ['requests', join(trial.driverRunId, 'requests.csv')]];
+    const preflightFailure = issues.length === 0 && preDriverFailure(trial, summary, classifier, [...eventIndex.values()], paths);
+    const driverArtifacts = [];
     let canRead = true;
-    for (const [key, filename] of paths) {
-      const path = join(trial.driverRunId, filename);
+    for (const [key, path] of paths) {
       const ref = classifier.files?.[key];
       if (ref?.path !== path) {
         issue('inconsistent', 'workload_path_conflict');
@@ -267,8 +369,22 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
         continue;
       }
       const expected = typeof ref.sha256 === 'string' && digest.test(ref.sha256) ? ref.sha256 : null;
-      if (!artifact(root, join(prefix, path), artifacts, null, expected) || !expected) canRead = false;
+      if (!artifact(root, join(prefix, path), driverArtifacts, null, expected) || !expected) canRead = false;
     }
+    if (summary?.execution?.error?.stage === 'PREFLIGHT') {
+      const executionLogs = trialFiles.filter(file => /^(driver|deployment|monitor)\.(stdout|stderr)\.log$/.test(file));
+      for (const file of executionLogs.filter(file => file.startsWith('deployment.'))) {
+        artifact(root, join(prefix, file), artifacts);
+      }
+      const contradictory = executionLogs.length > 0 || driverArtifacts.some(file => file.status !== 'missing');
+      if (contradictory) issue('inconsistent', 'pre_driver_artifact_conflict');
+      driverNotProduced = preflightFailure && !contradictory;
+      if (driverNotProduced) for (const file of driverArtifacts) {
+        file.status = 'not_produced';
+        file.reason = 'preflight_failed_before_driver';
+      }
+    }
+    artifacts.push(...driverArtifacts);
     if (canRead) {
       workload = readWorkload(join(root, prefix), trial.driverRunId);
       if (Object.entries(workload).some(([key, file]) => file.sha256 !== classifier.files[key].sha256)) {
@@ -329,12 +445,11 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
       }
     }
   }
-  if (entry(root, prefix)?.isDirectory()) {
-    for (const file of readdirSync(join(root, prefix)).sort().filter(file => /\.(stdout|stderr)\.log$/.test(file) && !file.startsWith('deployment.'))) {
-      artifact(root, join(prefix, file), artifacts);
-    }
+  for (const file of trialFiles.filter(file => /\.(stdout|stderr)\.log$/.test(file) && !file.startsWith('deployment.'))) {
+    artifact(root, join(prefix, file), artifacts);
   }
-  return { artifacts, issues, summary, result, clockVerified, earlyCleanup, eventIndex, requests: workload?.requests.value };
+  return { artifacts, issues, summary, result, clockVerified, earlyCleanup, driverNotProduced, sources,
+    eventIndex, requests: workload?.requests.value };
 }
 
 export function auditWorkflowCollection(directory) {

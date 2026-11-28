@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { generateCollectionManifest, generateRehearsalManifest, initializeCollection, openCollection } from './formal-collection.mjs';
 import { readWorkload } from './run-formal-healthy-release.mjs';
 import { classifyWorkflowClient } from './workflow-client-classifier.mjs';
@@ -77,10 +79,12 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
     : prevention ? 'PROMOTION_BLOCKED' : arm === 'H' ? 'PROMOTED' : 'SWITCHED';
   const command = { status: deploymentStatus, ...(arm === 'H' ? { event: 'candidate_promotion' }
     : { event: 'conventional_release', action: 'switch' }),
-  ...(['PROMOTED', 'SWITCHED'].includes(deploymentStatus) && { deployment_id: 'synthetic-deployment' }) };
+  ...(['PROMOTED', 'SWITCHED'].includes(deploymentStatus) && !config.omitDeploymentOwner &&
+    { deployment_id: 'synthetic-deployment' }) };
   const exit = ['PROMOTED', 'SWITCHED'].includes(deploymentStatus) ? 0 : 1;
-  at('deployment_returned', 6.1, { outcome: command, ...(scenario === 'S1' ? { exitCode: exit, signal: null }
+  at('deployment_returned', 6.1, { outcome: config.omitDeploymentOwner ? null : command, ...(scenario === 'S1' ? { exitCode: exit, signal: null }
     : { execution: { exit_code: exit, signal: null } }) });
+  if (arm === 'H' && config.monitor) at('monitor_invoked', 6.2, { deployment_id: command.deployment_id });
   write(join(directory, 'deployment.stdout.log'), command);
   writeFileSync(join(directory, 'deployment.stderr.log'), '');
   const writeStart = scenario === 'S3' && !config.failure ? at('fault_write_started', 18) : undefined;
@@ -93,14 +97,25 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
   const restoreAt = config.restoreAt ?? (scenario === 'S3' ? arm === 'H' ? detectAt : 34 : arm === 'H' ? 10 : 20);
   const samples = exposed && arm === 'C' ? [detectAt - 2, detectAt - 1, detectAt].map(seconds =>
     at('external_probe', seconds, { observation: { http_status: 500, version: '2.0.0' } }).id) : [];
-  const alert = samples.length ? at('external_alert', detectAt, { role: 'decision_alert', source_sample_ids: samples }) : undefined;
-  const receipt = exposed && arm === 'H' ? at('monitor_timing_received', detectAt, {
+  const alert = samples.length ? at('external_alert', detectAt, { role: 'decision_alert', source_sample_ids: samples,
+    source_sample_id: samples.at(-1), recorded_monotonic_ns: String(base + BigInt(detectAt) * S + 1n) }) : undefined;
+  const receipt = exposed && arm === 'H' ? at('monitor_timing_received', detectAt + 0.001, {
     marker: { event: 'locked_degradation_confirmed', occurred_monotonic_ns: String(base + BigInt(detectAt) * S) }
   }) : undefined;
   const locked = receipt ? at('monitor_locked_confirmation', detectAt, { source_event_id: receipt.id }) : undefined;
+  const restoreOwner = Object.hasOwn(config, 'restoreOwner') ? config.restoreOwner : command.deployment_id;
   const restore = exposed && !config.noRestore ? at(arm === 'H' ? 'automatic_restore_started' : 'operator_restore_invoked',
-    restoreAt, { role: 'normal_workflow_restore', ...(receipt && { source_event_id: receipt.id }),
+    restoreAt, { role: 'normal_workflow_restore', deployment_id: restoreOwner, ...(receipt && { source_event_id: receipt.id }),
       ...(alert && { alert_id: alert.id, due_monotonic_ns: String(base + BigInt(detectAt + 10) * S) }) }) : null;
+  const monitorReports = arm === 'H' && config.monitor ? config.monitor.map((status, index) =>
+    at('monitor_report', restoreAt + 1 + index, { outcome: { status, deployment_id: command.deployment_id } })) : [];
+  const monitorStatus = arm === 'H' && config.monitor ? at('monitor_worker_status', 120, {
+    outcome: { status: monitorReports.at(-1)?.outcome.status ?? 'ADMISSION_CLOSED' }
+  }) : undefined;
+  const restoreReturned = arm === 'C' && restore && config.conventionalReturn ? at('operator_restore_returned',
+    restoreAt + 1, { action_id: restore.id, outcome: {
+      status: config.returnStatus ?? 'RESTORED', deployment_id: config.omitReturnOwner ? undefined : restoreOwner
+    } }) : undefined;
   const rejected = prevention ? at('promotion_rejected', 6.1) : undefined;
   const stableContinuity = prevention ? at('stable_continuity_verified', 66) : undefined;
   at('driver_clock_reconciliation', 120.1, { passed: true });
@@ -109,11 +124,14 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
   writeFileSync(join(directory, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n');
   const raw = join(directory, runId);
   mkdirSync(raw);
-  write(join(raw, 'run.json'), { run_id: runId, status: 'complete', target_url: trialEnvironment.proxyUrl, clock_alignment: clock,
+  write(join(raw, 'run.json'), { run_id: runId, status: config.incompletePrimary ? 'incomplete' : 'complete', target_url: trialEnvironment.proxyUrl, clock_alignment: clock,
     git: { commit: gitRevision, working_tree: 'clean' },
     options: { rate: 5, duration_seconds: 120, warmup_seconds: 5, timeout_ms: 3000, max_concurrency: 50, max_lateness_ms: 200 } });
   const rows = Array.from({ length: 600 }, (_, index) => {
     const offset = 200 * index;
+    if (config.incompletePrimary && index === 150) {
+      return [runId, index + 1, offset, offset, '', 0, '', 'interrupted', '', '', '', '', false].join(',');
+    }
     const seconds = offset / 1000;
     const candidate = !prevention && !config.failure && seconds >= (arm === 'H' ? 7 : 8) &&
       (!restore || seconds < restoreAt) && (config.cleanupAt === undefined || seconds < config.cleanupAt);
@@ -139,7 +157,11 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
     arm, scenario, runId, trialId, directory, origin: origin ?? null, classifier: 'classifier.json',
     validity: config.invalid ? { status: 'invalid', issues: ['setup_or_clock_invalid'] }
       : config.review ? { status: 'needs_review', issues: ['observer_coverage_incomplete'] } : { status: 'valid', issues: [] },
-    workflow: { deployment: deploymentStatus, alert, locked_confirmation: locked, restore,
+    workflow: { deployment: config.omitDeploymentOwner ? 'UNKNOWN' : deploymentStatus,
+      alert, locked_confirmation: locked, restore, restore_outcome: restoreReturned,
+      monitor_status: monitorStatus,
+      ...(scenario === 'S1' ? { monitor_outcomes: monitorReports.map(event => ({ id: event.id, status: event.outcome.status })) }
+        : { monitor_reports: monitorReports }),
       primary_deployment_to_alert: scenario === 'S2' && alert ? elapsed(origin, alert) : null,
       ...(scenario === 'S3' && { detection: detection ? {
         status: config.uncertain ? 'origin_uncertain' : detectAt >= 80 ? 'post_cutoff_action' : 'observed', event_id: detection.id, originating_event_id: origin.id,
@@ -222,20 +244,103 @@ test('S3 preserves stage failure, signed origin bounds, strict cutoff, late and 
   const lab = fixture(t, (scenario, { trialId, arm: label }) => {
     if (scenario !== 'S3') return {};
     if (trialId.includes('p01-')) return { failure: label === 'H' };
-    if (trialId.includes('p02-')) return label === 'H' ? { uncertain: true } : { restoreAt: 79.6, exactCutoff: true };
-    return label === 'H' ? { restoreAt: 82 } : { noRestore: true, cleanupAt: 82 };
+    if (trialId.includes('p02-')) return label === 'H' ? { uncertain: true, monitor: ['LOCK_BUSY', 'ROLLED_BACK'] }
+      : { restoreAt: 79.6, exactCutoff: true, conventionalReturn: true };
+    return label === 'H' ? { restoreAt: 82, monitor: ['ROLLBACK_FAILED'] } : { noRestore: true, cleanupAt: 82 };
   });
   await lab.run(38);
   const report = lab.report();
   const [first, second, third] = report.pairs.filter(pair => pair.scenario === 'S3');
   assert.equal(arm(first, 'H').supporting.stageReason, 'deployment_failure');
   assert.equal(arm(first, 'H').metrics.recovery_success.status, 'not_applicable');
+  assert.equal(arm(first, 'H').supporting.detectionEvidence.occurrence, null);
   assert.deepEqual(arm(second, 'H').metrics.failure_detection_time.boundsNs, ['-1000000000', '1000000000']);
   assert.equal(arm(second, 'C').metrics.recovery_success.value, 'no_in_window_recovery');
   assert.equal(arm(second, 'C').supporting.lateRecovery.status, 'late_recovery_observed');
   assert.equal(arm(third, 'H').supporting.lateRecovery.status, 'late_recovery_observed');
   assert.notEqual(arm(third, 'C').supporting.lateRecovery.status, 'late_recovery_observed');
+  const healthyAware = arm(second, 'H').supporting;
+  const conventional = arm(second, 'C').supporting;
+  assert.equal(healthyAware.restoreOutcome, 'ROLLED_BACK');
+  assert.deepEqual(healthyAware.restoration.monitorReports.map(event => event.outcome), ['LOCK_BUSY', 'ROLLED_BACK']);
+  assert.equal(healthyAware.detectionEvidence.kind, 'locked_degradation_confirmation');
+  assert.equal(healthyAware.detectionEvidence.classification.status, 'origin_uncertain');
+  assert.notEqual(healthyAware.detectionEvidence.receiptNs, healthyAware.detectionEvidence.occurrence.atNs);
+  assert.equal(conventional.restoreOutcome, 'RESTORED');
+  assert.equal(conventional.detectionEvidence.kind, 'external_alert');
+  assert.equal(conventional.detectionEvidence.sourceSampleIds.length, 3);
+  assert.equal(conventional.lockDetection, null);
+  assert.notEqual(conventional.detectionEvidence.receiptNs, conventional.detectionEvidence.occurrence.atNs);
+  assert.equal(arm(third, 'H').supporting.restoreOutcome, 'ROLLBACK_FAILED');
+  assert.equal(arm(third, 'C').supporting.restoreOutcome, null);
+  assert.equal(arm(third, 'C').supporting.restoration.status, 'no_recorded_workflow_restoration');
   assert.equal(report.scenarios[2].recoveryFlow.allAssigned, 16);
+});
+
+test('conventional restore ownership is checked against the switch even without a return', async t => {
+  const cases = [
+    { name: 'matching owner with successful return', config: { conventionalReturn: true }, outcome: 'RESTORED' },
+    { name: 'internally consistent but foreign invocation and return',
+      config: { conventionalReturn: true, restoreOwner: 'foreign-deployment' }, conflict: true },
+    { name: 'invocation missing its owner', config: { restoreOwner: undefined }, conflict: true },
+    { name: 'trial deployment owner missing', config: { omitDeploymentOwner: true, restoreOwner: 'foreign-deployment',
+      conventionalReturn: true, omitReturnOwner: true }, conflict: true },
+    { name: 'foreign invocation without return', config: { restoreOwner: 'foreign-deployment' }, conflict: true },
+    { name: 'matching invocation without return', config: {}, outcome: null },
+    { name: 'matching invocation with failed return and optional owner omitted',
+      config: { conventionalReturn: true, omitReturnOwner: true, returnStatus: 'FAILED' }, outcome: 'FAILED' },
+    { name: 'matching invocation with recorded failed return',
+      config: { conventionalReturn: true, returnStatus: 'FAILED' }, outcome: 'FAILED' }
+  ];
+  const lab = fixture(t, (scenario, { trialId, arm: label }) => {
+    if (scenario !== 'S2' || label !== 'C') return {};
+    return cases[Number(trialId.match(/-p(\d+)-/)[1]) - 1].config;
+  });
+  await lab.run(16 + 2 * cases.length);
+  const report = lab.report();
+  assert.equal(report.audit.status, 'trial_integrity_issues');
+  const pairs = report.pairs.filter(pair => pair.scenario === 'S2');
+  const baseline = arm(pairs[0], 'C');
+  assert.equal(baseline.metrics.recovery_time.status, 'observed');
+  assert.equal(baseline.supporting.detectionEvidence.kind, 'external_alert');
+  for (const [i, sample] of cases.entries()) {
+    const pair = pairs[i];
+    const conventional = arm(pair, 'C');
+    const audit = report.audit.trials.find(trial => trial.trialId === conventional.trialId);
+    assert.deepEqual(audit.issues.map(issue => issue.code),
+      sample.conflict ? ['supporting_restore_source_conflict'] : [], sample.name);
+    if (sample.conflict) {
+      assert.equal(pair.acceptedAttemptId, null, sample.name);
+      assert.equal(conventional.accepted, false, sample.name);
+      assert.equal(conventional.supporting, null, sample.name);
+      assert.equal(conventional.metrics.recovery_time.status, 'invalid', sample.name);
+    } else {
+      assert.ok(pair.acceptedAttemptId, sample.name);
+      assert.equal(conventional.supporting.restoreOutcome, sample.outcome, sample.name);
+      assert.equal(conventional.supporting.restoration.status,
+        sample.outcome ? 'recorded_outcome' : 'outcome_unavailable', sample.name);
+      assert.deepEqual(conventional.metrics.recovery_time.value, baseline.metrics.recovery_time.value, sample.name);
+    }
+  }
+});
+
+test('S1 monitor references preserve refusal and termination and reject a conflicting source', async t => {
+  const lab = fixture(t, (_, { trialId }) => ({ monitor: trialId.includes('p01-') ? ['LOST_OWNERSHIP'] : [] }));
+  await lab.run(4);
+  const { pairs } = lab.report();
+  const first = arm(pairs[0], 'H');
+  assert.equal(first.supporting.restoration.status, 'recorded_refusal');
+  assert.equal(first.supporting.restoreOutcome, null);
+  assert.equal(arm(pairs[1], 'H').supporting.restoration.status, 'monitor_terminated_without_recorded_rollback');
+  const path = join(lab.root, first.evidenceRef, 'events.jsonl');
+  const records = readFileSync(path, 'utf8').trim().split('\n').map(JSON.parse);
+  records.find(event => event.event === 'monitor_report').outcome.deployment_id = 'wrong-owner';
+  writeFileSync(path, records.map(record => JSON.stringify(record)).join('\n') + '\n');
+  const report = lab.report();
+  assert.equal(report.audit.status, 'trial_integrity_issues');
+  assert.equal(arm(report.pairs[0], 'H').supporting, null);
+  assert.ok(report.audit.trials.find(item => item.trialId === first.trialId).issues.some(issue =>
+    issue.code === 'supporting_monitor_source_conflict'));
 });
 
 test('tampered, missing and traversal evidence fail closed without modifying input', async t => {
@@ -251,6 +356,17 @@ test('tampered, missing and traversal evidence fail closed without modifying inp
   assert.ok(tampered.audit.trials.flatMap(trial => trial.artifacts).some(file => file.status === 'corrupted'));
   rmSync(csv);
   assert.ok(lab.report().audit.trials.flatMap(trial => trial.artifacts).some(file => file.status === 'missing'));
+  writeFileSync(csv, original);
+  const classifierPath = join(path, 'classifier.json');
+  const classifier = read(classifierPath);
+  classifier.files.requests.sha256 = null;
+  write(classifierPath, classifier);
+  const unbound = lab.report();
+  assert.ok(unbound.audit.trials.flatMap(trial => trial.artifacts).some(file =>
+    file.path.endsWith('/requests.csv') && file.status === 'unverifiable'));
+  assert.equal(unbound.pairs[0].acceptedAttemptId, null);
+  assert.equal(unbound.audit.trials.find(trial => trial.trialId === arm(first, 'H').trialId).classifierReplay, 'unverified');
+  rmSync(csv);
   const outside = join(lab.parent, 'outside.csv');
   writeFileSync(outside, original);
   symlinkSync(outside, csv);
@@ -395,4 +511,158 @@ test('selected rehearsal arms retain provenance, safety holds and raw evidence w
 
   write(join(root, 'manifest.json'), { mode: 'formal', manifest });
   assert.throws(() => openCollection(root), /seed/);
+});
+
+function preflightFailureFixture(t) {
+  const parent = mkdtempSync(join(tmpdir(), 'wp5-preflight-fixture-'));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const root = join(parent, 'collection');
+  const environment = { ...frozen, project: 'health-aware-workflow-comparison' };
+  const manifest = generateRehearsalManifest({ sessionId: 'pre-driver-test', gitRevision, frozen: environment,
+    arms: [{ scenario: 'S3', arm: 'H' }] });
+  const [trial] = manifest.arms;
+  initializeCollection(root, manifest, { mode: 'rehearsal' });
+  writeFileSync(join(root, 'compose.txt'), 'sanitized fixture compose');
+  write(join(root, 'preflight.json'), { synthetic: true });
+  const collection = openCollection(root, { expectedMode: 'rehearsal' });
+  const { manifestHash } = collection.inspect();
+  const directory = join(root, 'rehearsal-evidence', trial.trialId);
+  mkdirSync(directory, { recursive: true });
+  const { scenario, arm, trialId, driverRunId: runId } = trial;
+  const events = [
+    { event: 'trial_started', scenario, arm, trialId, runId, frozen: environment },
+    { event: 'runner_error', stage: 'PREFLIGHT', reason: 'fixture preflight failure' },
+    { event: 'fault_stage_not_reached', reason: 'environment_failure' },
+    { event: 'operations_settlement', settled: true },
+    { event: 'driver_clock_reconciliation', passed: false }
+  ].map((event, i) => ({ ...event, id: trialId + ':' + (i + 1), host_monotonic_ns: String(base + BigInt(i)) }));
+  const inputs = { scenario, arm, expectedTargetUrl: environment.proxyUrl, exposureConfirmed: false };
+  const result = classifyWorkflowClient(inputs);
+  const classifier = { inputs, result, files: Object.fromEntries(
+    Object.entries(readWorkload(directory, runId)).map(([key, { value, ...ref }]) => [key, ref])) };
+  const summary = {
+    scenario, arm, trialId, runId, directory, classifier: 'classifier.json',
+    stage: 'STAGE_NOT_REACHED', fault_stage_reason: 'environment_failure', deployment_invocation: null,
+    execution: { status: 'incomplete', error: events[1], driver: null, deployment: null, operations_settled: true },
+    preparation: { status: 'stage_not_reached', invocation: null, acknowledgment: null },
+    workflow: { deployment: 'NOT_INVOKED', restore: null, recovery: result.recovery, monitor_reports: [] },
+    validity: { status: 'invalid', issues: ['setup_or_clock_invalid'] },
+    cleanup: { status: 'blocked' }, reset: { status: 'unverified' }, nextArmAllowed: false
+  };
+  const ledger = (sequence, payload) => write(join(root, 'ledger', String(sequence).padStart(6, '0') + '.json'),
+    { sequence, manifestHash, mode: 'rehearsal', recordedAt: '2026-11-25T00:00:00.000Z', ...payload });
+  const outcomeRef = join(directory, 'summary.json');
+  const publish = () => {
+    writeFileSync(join(directory, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n');
+    write(join(directory, 'classifier.json'), classifier);
+    write(outcomeRef, summary);
+    ledger(2, { type: 'outcome', trialId, startedAt: 1, outcomeRef, outcome: summary });
+  };
+  ledger(1, { type: 'start', trial, evidencePath: directory, pid: process.pid, host: hostname() });
+  publish();
+  return { root, parent, collection, directory, runId, summary, events, classifier, publish };
+}
+
+const driverFiles = audit => audit.artifacts.filter(file => /\/(run\.json|requests\.csv)$/.test(file.path));
+
+test('CLI audits an intact pre-Driver invalid attempt both before and after reconciliation', t => {
+  const lab = preflightFailureFixture(t);
+  for (const reconciled of [false, true]) {
+    if (reconciled) lab.collection.reconcile({ ...review, operationsSettled: true, resetVerified: true });
+    const before = snap(lab.root);
+    const output = join(lab.parent, 'report-' + reconciled);
+    const cli = spawnSync(process.execPath, [fileURLToPath(new URL('analyze-workflow-collection.mjs', import.meta.url)),
+      'report', lab.root, '--out', output], { encoding: 'utf8' });
+    assert.equal(cli.status, 0, cli.stderr);
+    const audit = read(join(output, 'integrity.json'));
+    assert.equal(audit.status, 'provenance_unverifiable');
+    assert.equal(audit.collectionState, reconciled ? 'collection_complete' : 'reset_blocked');
+    assert.deepEqual(audit.operatorAnnotations.map(event => event.type), reconciled ? ['reconcile'] : []);
+    const [entry] = audit.trials;
+    assert.equal(entry.clockVerified, false);
+    assert.equal(entry.classifierReplay, 'not_run_pre_driver');
+    assert.deepEqual(driverFiles(entry).map(file => file.status), ['not_produced', 'not_produced']);
+    const report = analyzeWorkflowCollection(lab.root);
+    const [attempt] = report.rehearsalArms;
+    assert.equal(attempt.started, true);
+    assert.equal(attempt.status, 'completed');
+    assert.equal(attempt.recordedOutcome, 'NOT_INVOKED');
+    assert.equal(attempt.accepted, false);
+    assert.equal(attempt.validity.status, 'invalid');
+    assert.deepEqual(attempt.safety, { cleanup: 'blocked', reset: 'unverified', nextArmAllowed: false });
+    assert.equal(attempt.supporting, null);
+    assert.ok(Object.values(attempt.metrics).every(metric => metric.status === 'invalid' &&
+      metric.reason === 'preflight_failed_before_driver' && !Object.hasOwn(metric, 'value')));
+    assert.deepEqual(report.pairs, []);
+    assert.deepEqual(report.scenarios, []);
+    assert.deepEqual(snap(lab.root), before);
+  }
+});
+
+test('pre-Driver exemption fails closed on lifecycle and artifact contradictions', async t => {
+  const cases = [
+    ['spawn without notification', lab => { lab.events[2].event = 'driver_spawned'; }, 'missing'],
+    ['startup notification', lab => { lab.events[2].event = 'driver_start_notification_received'; }, 'missing'],
+    ['insufficient lifecycle', lab => { lab.events.pop(); }, 'missing'],
+    ['wrong fault stage', lab => { lab.summary.stage = 'FAULT_ACKNOWLEDGED'; }, 'missing'],
+    ['wrong classifier input', lab => { lab.classifier.inputs.arm = 'C'; }, 'missing'],
+    ['unsafe classifier path', lab => { lab.classifier.files.run.path = '../run.json'; }, 'missing'],
+    ['unexpected unbound Driver artifact', lab => {
+      mkdirSync(join(lab.directory, lab.runId));
+      write(join(lab.directory, lab.runId, 'run.json'), {});
+    }, 'unverifiable'],
+    ['symlink', lab => {
+      mkdirSync(join(lab.directory, lab.runId));
+      symlinkSync(join(lab.directory, 'summary.json'), join(lab.directory, lab.runId, 'run.json'));
+    }, 'inconsistent'],
+    ['partial started Driver', lab => {
+      lab.events[2].event = 'driver_spawned';
+      mkdirSync(join(lab.directory, lab.runId));
+      writeFileSync(join(lab.directory, lab.runId, 'run.json'), '{}');
+      lab.classifier.files.run.sha256 = sha('{}');
+    }, 'missing']
+  ];
+  for (const [name, mutate, expected] of cases) await t.test(name, sub => {
+    const lab = preflightFailureFixture(sub);
+    mutate(lab);
+    lab.publish();
+    const report = analyzeWorkflowCollection(lab.root);
+    assert.equal(report.audit.status, 'trial_integrity_issues');
+    assert.ok(driverFiles(report.audit.trials[0]).some(file => file.status === expected));
+    assert.ok(driverFiles(report.audit.trials[0]).every(file => file.status !== 'not_produced'));
+    if (name === 'spawn without notification') {
+      const out = join(lab.parent, 'integrity-report');
+      const cli = spawnSync(process.execPath, [fileURLToPath(new URL('analyze-workflow-collection.mjs', import.meta.url)),
+        'report', lab.root, '--out', out], { encoding: 'utf8' });
+      assert.equal(cli.status, 1, cli.stderr);
+      assert.equal(read(join(out, 'integrity.json')).status, 'trial_integrity_issues');
+    }
+  });
+  await t.test('malformed events', sub => {
+    const lab = preflightFailureFixture(sub);
+    writeFileSync(join(lab.directory, 'events.jsonl'), 'invalid JSON');
+    const report = analyzeWorkflowCollection(lab.root);
+    assert.equal(report.audit.status, 'trial_integrity_issues');
+    assert.ok(report.audit.trials[0].artifacts.some(file => file.status === 'corrupted'));
+    assert.ok(driverFiles(report.audit.trials[0]).every(file => file.status === 'missing'));
+  });
+});
+
+test('WP5 keeps a certified late recovery and insufficient primary evidence separate', async t => {
+  const lab = fixture(t, scenario => scenario === 'S3' ? { restoreAt: 82, incompletePrimary: true } : {});
+  await lab.run(34);
+  const report = lab.report();
+  const item = arm(report.pairs.find(pair => pair.scenario === 'S3'), 'H');
+  assert.equal(item.supporting.clientRecovery.status, 'insufficient_evidence');
+  assert.equal(item.supporting.lateRecovery.status, 'late_recovery_observed');
+  assert.equal(item.supporting.lateRecovery.primaryAbsenceEstablished, false);
+  assert.equal(item.metrics.recovery_success.status, 'insufficient_evidence');
+  assert.equal(item.metrics.recovery_time.status, 'insufficient_evidence');
+  assert.equal(Object.hasOwn(item.metrics.recovery_time, 'value'), false);
+  const target = join(lab.parent, 'late-report');
+  writeWorkflowReports(report, target, { analysisGitRevision: gitRevision, analysisTimestamp: '2026-11-25T00:00:00.000Z' });
+  const persisted = arm(read(join(target, 'inventory.json')).find(pair => pair.scenario === 'S3'), 'H');
+  assert.deepEqual(persisted.supporting.clientRecovery, item.supporting.clientRecovery);
+  assert.deepEqual(persisted.supporting.lateRecovery, item.supporting.lateRecovery);
+  assert.deepEqual(persisted.metrics.recovery_time, item.metrics.recovery_time);
 });

@@ -7,7 +7,7 @@ import { parseArgs, promisify } from 'node:util';
 import { collectionEvidenceDirectory } from './formal-collection.mjs';
 import { auditWorkflowCollection, inside } from './workflow-evidence-audit.mjs';
 
-const version = '1.0.0';
+const version = '1.1.0';
 const metrics = ['failure_detection_time', 'recovery_time', 'observed_downtime',
   'failed_requests', 'recovery_success', 'deployment_overhead'];
 const limitations = [
@@ -104,6 +104,9 @@ function metricsFor(trial, evidence) {
   const unavailable = (status, reason) => Object.fromEntries(metrics.map(metric => [metric, state(status, reason)]));
   if (!trial.terminal) return unavailable('missing', trial.status);
   const { summary, result, clockVerified, earlyCleanup } = evidence ?? {};
+  if (evidence?.driverNotProduced && !evidence.issues.some(bad) && !evidence.artifacts.some(bad)) {
+    return unavailable('invalid', 'preflight_failed_before_driver');
+  }
   if (!summary || !result) return unavailable(evidence?.issues.some(bad) ||
     evidence?.artifacts.some(item => ['corrupted', 'inconsistent'].includes(item.status)) ? 'invalid' : 'missing',
   'verified_metric_inputs_unavailable');
@@ -168,7 +171,32 @@ function supporting(evidence) {
   const { workflow = {}, observer = {}, preparation = {} } = summary;
   const event = e => e ? { id: e.id, atNs: e.host_monotonic_ns, postCutoff: e.post_cutoff_action ?? e.after_primary_cutoff ?? null } : null;
   const action = workflow.restore;
-  const actionable = summary.arm === 'H' ? workflow.locked_confirmation : workflow.alert;
+  const actionable = evidence.sources?.detection;
+  const decision = evidence.sources?.returned;
+  const reports = (evidence.sources?.reports ?? []).map(report => ({
+    ...event(report), outcome: report.outcome.status, deploymentId: report.outcome.deployment_id
+  }));
+  const rollback = reports.filter(report =>
+    ['ROLLED_BACK', 'ROLLBACK_FAILED', 'FINALIZATION_FAILED'].includes(report.outcome));
+  const refusal = reports.some(report => ['LOST_OWNERSHIP', 'RECONCILIATION_REQUIRED'].includes(report.outcome));
+  const worker = evidence.sources?.worker;
+  const monitor = evidence.sources?.monitor;
+  const recordedDetection = summary.arm === 'H' ? workflow.locked_confirmation : workflow.alert;
+  const restoreOutcome = summary.arm === 'H'
+    ? rollback.length === 1 ? rollback[0].outcome : null : decision?.outcome?.status ?? null;
+  const restoration = {
+    kind: summary.arm === 'H' ? 'automatic_rollback' : 'conventional_restore',
+    status: rollback.length || decision?.outcome ? 'recorded_outcome'
+      : refusal || decision?.event === 'operator_restore_not_invoked' ? 'recorded_refusal'
+      : action || decision || (worker && ['ROLLED_BACK', 'ROLLBACK_FAILED', 'FINALIZATION_FAILED'].includes(worker.outcome?.status))
+        ? 'outcome_unavailable'
+        : worker ? 'monitor_terminated_without_recorded_rollback'
+          : monitor ? 'outcome_unavailable' : 'no_recorded_workflow_restoration',
+    outcome: restoreOutcome,
+    returnEvent: event(decision),
+    monitorReports: reports,
+    monitorTermination: worker ? { ...event(worker), status: worker.outcome?.status ?? null } : null
+  };
   const external = observer.stable_verification ?? observer.verification;
   const latency = [];
   if (result?.accounting.dispatched && requests) {
@@ -190,8 +218,16 @@ function supporting(evidence) {
     reset: summary.reset?.status ?? null, earlyCleanup: evidence.earlyCleanup,
     observerVerification: event(external), preFaultVerification: event(summary.candidate_verified),
     origin: event(summary.origin), faultWriteStart: event(summary.fault_write_started),
-    detection: event(actionable), thirdFailure: event(workflow.third_failure), restore: event(action),
-    lockDetection: workflow.detection ?? null, detectionToActionNs: delta(actionable, action),
+    detection: event(recordedDetection), thirdFailure: event(workflow.third_failure), restore: event(action),
+    lockDetection: summary.arm === 'H' ? workflow.detection ?? null : null,
+    detectionEvidence: {
+      kind: summary.arm === 'H' ? 'locked_degradation_confirmation' : 'external_alert',
+      occurrence: event(actionable), receiptNs: evidence.sources?.receiptNs ?? null,
+      sourceEventId: actionable?.source_event_id ?? actionable?.source_sample_id ?? null,
+      sourceSampleIds: actionable?.source_sample_ids ?? [],
+      classification: workflow.detection ?? null
+    },
+    detectionToActionNs: delta(recordedDetection, action),
     originToExternalNs: delta(summary.origin, external),
     operatorDelay: workflow.alert_to_restore ?? null, activationToAlert: workflow.fault_ack_to_alert ?? null,
     preventionDecision: workflow.promotion_rejection_latency ?? null,
@@ -202,7 +238,7 @@ function supporting(evidence) {
     routeTiming: workflow.route_timing_bounds ? Object.fromEntries(['candidate_installation', 'stable_restoration'].map(key =>
       [key, { earliest: event(workflow.route_timing_bounds[key]?.earliest_event),
         latest: event(workflow.route_timing_bounds[key]?.latest_event) }])) : null,
-    restoreOutcome: workflow.restore_outcome?.outcome?.status ?? null,
+    restoreOutcome, restoration,
     successfulResponseLatencyMs: summarize(latency)
   };
 }
@@ -338,7 +374,8 @@ export function analyzeWorkflowCollection(directory) {
     ...(mode === 'rehearsal' && { mode, sessionId: manifest.sessionId }),
     collectionArtifacts: input.artifacts, issues: input.issues,
     trials: [...input.trialEvidence].map(([trialId, evidence]) =>
-      ({ trialId, artifacts: evidence.artifacts, issues: evidence.issues, clockVerified: evidence.clockVerified ?? false })),
+      ({ trialId, artifacts: evidence.artifacts, issues: evidence.issues, clockVerified: evidence.clockVerified ?? false,
+        classifierReplay: evidence.result ? 'matched' : evidence.driverNotProduced ? 'not_run_pre_driver' : 'unverified' })),
     collectionState: input.ledger?.status ?? 'unavailable',
     operatorAnnotations: (input.ledger?.events ?? []).filter(event =>
       ['pair_decision', 'reconcile', 'preflight_blocked', 'interrupted'].includes(event.type)).map(event =>
