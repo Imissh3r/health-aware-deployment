@@ -198,6 +198,10 @@ function supporting(evidence) {
     monitorTermination: worker ? { ...event(worker), status: worker.outcome?.status ?? null } : null
   };
   const external = observer.stable_verification ?? observer.verification;
+  const delay = [...evidence.eventIndex.values()].filter(item =>
+    ['operator_delay_scheduled', 'operator_delay_expired', 'operator_delay_wait_failed',
+      'operator_restore_not_invoked', 'operator_restore_invoked', 'operator_restore_returned'].includes(item.event));
+  const schedule = delay.find(item => item.event === 'operator_delay_scheduled');
   const latency = [];
   if (result?.accounting.dispatched && requests) {
     for (const seq of result.accounting.dispatched) {
@@ -230,6 +234,18 @@ function supporting(evidence) {
     detectionToActionNs: delta(recordedDetection, action),
     originToExternalNs: delta(summary.origin, external),
     operatorDelay: workflow.alert_to_restore ?? null, activationToAlert: workflow.fault_ack_to_alert ?? null,
+    operatorDelayLifecycle: schedule ? { dueNs: schedule.due_monotonic_ns,
+      expiryEvidence: schedule.deployment_id ? 'separate_observation_contract' : 'legacy_not_recorded',
+      milestones: delay.map(item => ({ ...event(item), kind: item.event, alertId: item.alert_id ?? null,
+        scheduleId: item.schedule_id ?? null, expiryId: item.expiry_id ?? null, actionId: item.action_id ?? null,
+        owner: item.deployment_id ?? null, completionMinusDueNs: item.completion_minus_due_ns ?? null,
+        waitFailure: item.event === 'operator_delay_wait_failed' ? item.reason : null })) } : null,
+    lifecycle: summary.driver_lifecycle ? {
+      driver: summary.driver_lifecycle, prospectiveAdmissionLimitNs: summary.trigger_admission_limit_ns,
+      parentClosure: event(summary.trigger_admission_closure),
+      monitorStopRequest: event([...evidence.eventIndex.values()].find(item => item.event === 'monitor_stop_requested')),
+      workerClosure: [...evidence.eventIndex.values()].find(item => item.event === 'monitor_worker_admission_closed')?.outcome ?? null
+    } : null,
     preventionDecision: workflow.promotion_rejection_latency ?? null,
     preparationIntervals: Object.fromEntries(['acknowledgment_to_confirmation', 'confirmation_to_deployment',
       'acknowledgment_to_deployment', 'deployment_to_acknowledgment'].map(key => [key, preparation[key] ?? null])),

@@ -27,6 +27,8 @@ async function fixture(t, cfg = {}) {
   let restoredAt;
   let driverStopped = false;
   let restoreCount = 0;
+  let delayWaiting = false;
+  let failingProbeStreak = 0;
   const events = [];
   const queue = [];
   const schedule = (at, callback) => queue.push({ at, callback });
@@ -44,6 +46,13 @@ async function fixture(t, cfg = {}) {
   const ops = {
     now: () => now,
     waitUntil(at, signal) {
+      if (cfg.operator && delayWaiting) {
+        delayWaiting = false;
+        if (cfg.operator.fail) return Promise.reject(new DOMException('fixture', 'AbortError'));
+        if (cfg.operator.premature) return Promise.resolve();
+        if (cfg.operator.loseOwner) schedule(at, () => { state = { ...owner, deployment_id: 'other' }; });
+        at += BigInt(cfg.operator.wakeLate ?? 0) * second;
+      }
       if (now >= at || signal?.aborted) return Promise.resolve();
       return new Promise(resolve => {
         const wake = () => {
@@ -118,6 +127,7 @@ async function fixture(t, cfg = {}) {
       note('probe');
       if (!invoke || state !== owner || (cfg.noAlert && (now - invoke) % (3n * second) === 0n) ||
           (cfg.lateAlert && now < invoke + BigInt(cfg.lateAlert) * second)) return stable;
+      if (cfg.operator && ++failingProbeStreak === 3 && arm === 'C') delayWaiting = true;
       return faulty;
     },
     async deploy() {
@@ -153,9 +163,11 @@ async function fixture(t, cfg = {}) {
       return { finished: finished.promise, stop() { note('monitor_stop'); } };
     },
     async restore(_arm, _id, capture, onInvoke) {
+      if (onInvoke && cfg.operator?.invokeLate) await ops.waitUntil(now + BigInt(cfg.operator.invokeLate) * second);
       onInvoke?.();
       const workflow = restoreCount++ === 0 && cfg.noAlert !== true;
       note(workflow ? 'restore' : 'cleanup_restore');
+      if (onInvoke && cfg.operator?.returnLate) await ops.waitUntil(now + BigInt(cfg.operator.returnLate) * second);
       if (workflow && cfg.restoreTimeout) {
         capture(outcome('RESTORED', { timedOut: true, exitCode: null, action: 'restore' }));
         throw new Error('fixture restore timeout');
@@ -368,4 +380,43 @@ test('an admitted alert near the horizon settles its operator wait after Driver 
   assert.ok(events.find(([name]) => name === 'clear_fault')[1] >= events.find(([name]) => name === 'restore')[1]);
   assert.equal(result.execution.operations_settled, true);
   assert.equal(result.nextArmAllowed, true);
+});
+
+test('delay expiry, invocation and return each use their actual cutoff side', async t => {
+  for (const [alert, operator, expected] of [
+    [47, { invokeLate: 2 }, [false, true, true]],
+    [48, {}, [true, true, true]],
+    [47, { returnLate: 2 }, [false, false, true]],
+    [47, { wakeLate: 2 }, [true, true, true]]
+  ]) {
+    const { log } = await fixture(t, { lateAlert: alert, operator });
+    const deadline = log.find(event => event.event === 'operator_delay_scheduled');
+    const expiry = log.find(event => event.event === 'operator_delay_expired');
+    const invoke = log.find(event => event.event === 'operator_restore_invoked');
+    const returned = log.find(event => event.event === 'operator_restore_returned');
+    assert.deepEqual([expiry, invoke, returned].map(event => event.post_cutoff_action), expected);
+    assert.equal(expiry.schedule_id, deadline.id);
+    assert.equal(expiry.completion_minus_due_ns, String(BigInt(operator.wakeLate ?? 0) * second));
+    assert.equal(invoke.expiry_id, expiry.id);
+    assert.equal(returned.action_id, invoke.id);
+  }
+});
+
+test('delay failure or refusal never fabricates a restoration invocation or return', async t => {
+  for (const operator of [{ fail: true }, { premature: true }, { loseOwner: true },
+    { invokeLate: 40 }, { wakeLate: 40 }]) {
+    const { result, log } = await fixture(t, { lateAlert: operator.invokeLate || operator.wakeLate ? 110 : 5, operator });
+    const expiry = log.find(event => event.event === 'operator_delay_expired');
+    assert.equal(Boolean(expiry), Boolean(operator.loseOwner || operator.invokeLate));
+    assert.equal(log.some(event => event.event === 'operator_delay_wait_failed'), !expiry);
+    assert.equal(log.some(event => event.event === 'operator_restore_invoked' || event.event === 'operator_restore_returned'), false);
+    if (operator.invokeLate || operator.wakeLate) {
+      assert.equal(result.execution.operations_settled, false);
+      assert.equal(result.nextArmAllowed, false);
+      assert.equal(result.workflow.restore_outcome.event, 'operator_restore_not_invoked');
+    } else {
+      assert.equal(result.workflow.restore_outcome.event, 'operator_restore_not_invoked');
+    }
+    if (operator.loseOwner) assert.equal(result.nextArmAllowed, false);
+  }
 });

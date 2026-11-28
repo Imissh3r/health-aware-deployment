@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { classifyWorkflowClient } from './workflow-client-classifier.mjs';
-import { command, controllerResult, liveAdapters, readWorkload } from './run-formal-healthy-release.mjs';
+import { command, controllerResult, driverLifecycle, liveAdapters, readWorkload } from './run-formal-healthy-release.mjs';
 
 const SECOND = 1_000_000_000n;
 const PRIMARY = 60n * SECOND;
@@ -125,12 +125,17 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
   let restoreTask;
   let alert;
   let operatorDue;
+  let operatorSchedule;
+  let cancelOperatorWait;
+  let cancelRestoreAdmission;
   let ownershipUncertain = false;
   let executionError;
   let observerError;
   let observerEnd;
   let observerTask;
   let admissionClosed = false;
+  let admissionClosure;
+  const admissionTimer = new AbortController();
   let settlementDeadline;
   let operationsExpired = false;
   let primaryWaitComplete = false;
@@ -144,54 +149,107 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
   function stopMonitor() {
     if (monitor && !monitorStopped) {
       monitorStopped = true;
+      record('monitor_stop_requested', { source_event_id: admissionClosure.id });
       monitor.stop();
     }
   }
 
+  function closeAdmission(reason, source) {
+    if (admissionClosed) return;
+    admissionClosed = true;
+    admissionTimer.abort();
+    admissionClosure = record('trigger_admission_closed', { reason, source_event_id: source?.id ?? null });
+    stopMonitor();
+  }
+
   async function performRestore() {
     const owner = deployment.deployment_id;
-    await ops.waitUntil(operatorDue);
+    const links = { alert_id: alert.id, schedule_id: operatorSchedule.id, deployment_id: owner,
+      due_monotonic_ns: String(operatorDue) };
+    const atCutoff = at => ({ post_cutoff_action: at >= cutoff });
+    let expiry;
+    const timer = new AbortController();
+    const refuse = reason => {
+      const at = ops.now();
+      restoreReturned = record('operator_restore_not_invoked', { ...links, expiry_id: expiry?.id ?? null,
+        reason, ...atCutoff(at) }, at);
+    };
+    cancelOperatorWait = () => {
+      timer.abort();
+      const at = ops.now();
+      record('operator_delay_wait_failed', { ...links, reason: 'settlement_deadline', ...atCutoff(at) }, at);
+      refuse('Settlement deadline elapsed during operator wait');
+    };
+    let completed;
+    try {
+      await ops.waitUntil(operatorDue, timer.signal);
+      completed = ops.now();
+    } catch (error) {
+      if (timer.signal.aborted) return;
+      const at = ops.now();
+      record('operator_delay_wait_failed', { ...links, reason: error?.name === 'AbortError' ? 'cancelled' : 'wait_failed',
+        ...atCutoff(at) }, at);
+      refuse('Operator delay wait did not complete');
+      return;
+    } finally {
+      cancelOperatorWait = undefined;
+    }
+    if (timer.signal.aborted) return;
+    if (completed < operatorDue) {
+      record('operator_delay_wait_failed', { ...links, reason: 'premature_completion',
+        completion_minus_due_ns: String(completed - operatorDue), ...atCutoff(completed) }, completed);
+      refuse('Operator delay ended before its deadline');
+      return;
+    }
+    expiry = record('operator_delay_expired', { ...links,
+      completion_minus_due_ns: String(completed - operatorDue), ...atCutoff(completed) }, completed);
+    cancelRestoreAdmission = () => refuse('Settlement deadline elapsed before restore invocation');
     try {
       if (operationsExpired || (settlementDeadline !== undefined && ops.now() >= settlementDeadline)) {
-        restoreReturned = record('operator_restore_not_invoked', { reason: 'Settlement deadline elapsed',
-          alert_id: alert.id, deployment_id: owner });
+        refuse('Settlement deadline elapsed');
         return;
       }
       if (!owns(ops.routingState(), owner)) {
-        restoreReturned = record('operator_restore_not_invoked', { reason: 'Deployment no longer solely owns the active route',
-          alert_id: alert.id, deployment_id: owner });
+        refuse('Deployment no longer solely owns the active route');
         return;
       }
       const result = await ops.restore('C', owner, raw => {
         // This callback can precede an adapter rejection for a parseable refusal.
         restoreReturned = { raw };
       }, () => {
+        if (!owns(ops.routingState(), owner)) throw new Error('Deployment no longer solely owns the active route');
         const at = ops.now();
         if (operationsExpired || (settlementDeadline !== undefined && at >= settlementDeadline)) {
           throw new Error('Settlement deadline elapsed before restore invocation');
         }
         restore = record('operator_restore_invoked', { role: 'normal_workflow_restore',
-          deployment_id: owner, alert_id: alert.id, due_monotonic_ns: String(operatorDue),
+          ...links, expiry_id: expiry.id,
           post_cutoff_action: at >= cutoff }, at);
+        cancelRestoreAdmission = undefined;
       });
-      finishRestore(result);
+      finishRestore(result, null, expiry.id);
     } catch (error) {
-      finishRestore(null, error);
+      if (restore) finishRestore(null, error, expiry.id);
+      else if (!operationsExpired) refuse(message(error));
+    } finally {
+      cancelRestoreAdmission = undefined;
     }
   }
 
-  function finishRestore(result, error) {
+  function finishRestore(result, error, expiryId) {
     const raw = restoreReturned?.raw;
     const execution = raw ? capture('operator-restore', raw) : null;
     const outcome = raw ? controllerResult(raw, 'C', true) : result;
     if (!outcome || (execution && uncertainExecution(execution))) ownershipUncertain = true;
-    restoreReturned = record('operator_restore_returned', { action_id: restore?.id ?? null,
-      execution, outcome, reason: error ? message(error) : null });
+    const at = ops.now();
+    restoreReturned = record('operator_restore_returned', { action_id: restore.id, expiry_id: expiryId,
+      deployment_id: restore.deployment_id, post_cutoff_action: at >= cutoff,
+      execution, outcome, reason: error ? message(error) : null }, at);
   }
 
   let alertCursor = 0;
   function evaluateAlertSamples() {
-    if (arm !== 'C' || deployment?.status !== 'SWITCHED' || alert || admissionClosed ||
+    if (arm !== 'C' || deployment?.status !== 'SWITCHED' || alert || admissionClosed || ops.now() >= horizon ||
         (postRollout && !faultAck)) return;
     while (alertCursor < samples.length) {
       const sample = samples[alertCursor++];
@@ -204,7 +262,8 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
         alert = record('external_alert', { role: 'decision_alert', source_sample_ids: [...alertStreak],
           source_sample_id: sample.id, recorded_monotonic_ns: String(ops.now()), post_cutoff_action: completed >= cutoff }, completed);
         operatorDue = completed + OPERATOR_DELAY;
-        record('operator_delay_scheduled', { alert_id: alert.id, due_monotonic_ns: String(operatorDue), delay_ms: 10_000 });
+        operatorSchedule = record('operator_delay_scheduled', { alert_id: alert.id, deployment_id: deployment.deployment_id,
+          due_monotonic_ns: String(operatorDue), delay_ms: 10_000 });
         restoreTask = performRestore();
         return;
       }
@@ -260,6 +319,8 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
       monitorReports.push(record('monitor_report', { outcome: report.value }));
     } else if (report.type === 'status') {
       monitorStatus = record('monitor_worker_status', { outcome: report.value });
+    } else if (report.type === 'admission') {
+      record('monitor_worker_admission_closed', { outcome: report.value });
     }
   }
 
@@ -335,14 +396,16 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
     driverDone = driver.finished.then(raw => {
       const at = ops.now();
       driverExit = record('driver_finished', { execution: capture('driver', raw) }, at);
-      admissionClosed = true;
       settlementDeadline = at + SETTLEMENT;
-      stopMonitor();
+      closeAdmission('driver_exit', driverExit);
       return null;
     });
     bracket = startClock(await untilOr(ops, spawned + STARTUP, Promise.race([notification.promise, driverDone])), spawned, runId);
     if (!bracket) throw new Error('Missing, late, or invalid Driver V1 startup notification');
     horizon = BigInt(bracket.start_before_ns) + DURATION;
+    void ops.waitUntil(horizon, admissionTimer.signal).then(() => {
+      if (ops.now() >= horizon) closeAdmission('prospective_limit_reached');
+    }, () => { if (!admissionTimer.signal.aborted) closeAdmission('admission_timer_failed'); });
     const warm = BigInt(bracket.start_after_ns) + WARMUP;
     await untilOr(ops, warm, driverDone);
     readiness(postRollout ? 'before_deployment' : 'before_fault', warm);
@@ -449,7 +512,7 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
     }
     await driverDone;
   } catch (error) {
-    executionError = record('runner_error', { stage, reason: message(error) });
+    executionError = record('runner_error', { stage, reason: message(error), ...(error?.diagnostic && { diagnostic: error.diagnostic }) });
     if (postRollout && !origin) {
       stageReason ??= stage === 'PREFLIGHT' ? 'environment_failure'
         : stage === 'FAULT_PREPARATION' ? 'fault_acknowledgment_unverified' : 'measurement_coverage_failure';
@@ -460,8 +523,7 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
   }
 
   await driverDone;
-  admissionClosed = true;
-  stopMonitor();
+  if (driver) closeAdmission('runner_finalization', driverExit);
   stopObserver.abort();
   await observerTask;
   const operations = (async () => {
@@ -472,6 +534,10 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
   settlementDeadline ??= ops.now() + SETTLEMENT;
   const settled = await untilOr(ops, settlementDeadline, operations);
   operationsExpired = !settled;
+  if (operationsExpired) {
+    cancelOperatorWait?.();
+    cancelRestoreAdmission?.();
+  }
   record('operations_settlement', { settled: settled === true, deadline_ns: String(settlementDeadline) });
 
   const workload = readWorkload(directory, runId);
@@ -687,7 +753,10 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
     ...(postRollout && { deployment_invocation: deploymentInvoked ?? null, fault_stage_reason: stageReason ?? null,
       candidate_verified: candidateVerified ?? null, fault_write_started: faultStarted ?? null,
       fault_state_after_write: faultStateAfterWrite ?? null, fault_write_bracket: elapsed(faultStarted, faultAck),
-      trigger_admission_end_ns: horizon === undefined ? null : String(horizon) }),
+    }),
+    trigger_admission_limit_ns: horizon === undefined ? null : String(horizon),
+    trigger_admission_closure: admissionClosure ?? null,
+    driver_lifecycle: driverLifecycle(classification, driverExit),
     execution: { status: executionError ? 'incomplete' : 'completed', error: executionError ?? null,
       driver: driverExit ?? null, deployment: deployReturned ?? null, operations_settled: settled === true },
     preparation: postRollout ? {

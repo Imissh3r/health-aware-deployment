@@ -241,3 +241,33 @@ Review this arm's acceptance evidence.
 - Actual detection timing, qualifying alert samples, the scripted operator delay and owned conventional restoration when observed.
 - Client exposure, failed requests, sampled disruption, the earliest certifiable recovery milestone and separate primary and supplementary recovery classifications.
 - Full Driver and observer lifecycle, settled operations, clear attribution of workflow recovery and cleanup, explicit fault clearance and verified stable reset.
+
+## Single-operator cross-session admission
+
+The operator approved one operator, one comparison stack, one active collection and no concurrent or unattended execution on November 28, 2026. This procedure applies to every admission, including rehearsals. WP4 enforces holds for the collection being opened. The routing lock protects routing operations. Cross-session stop-all enforcement depends on operator compliance.
+
+The registered parent for this checkout is the canonical repository `experiments/results` directory. The six restricted launchers call `launchReviewedRehearsal` in `tools/experiments/rehearsal-environment.mjs`, which derives `experiments/results/rehearsal-<session>` and checks the parent resolves to that repository path. The existing registered WP4 roots are `rehearsal-d2-first`, `rehearsal-d3-s2-c`, `rehearsal-d4-s2-h`, `rehearsal-d7-s1-c`, `rehearsal-d7-s3-h`, `rehearsal-d7-s3-h-r01` and `rehearsal-d7-s3-c` under that parent. Older pilot directories are historical artifacts, not approved WP4 execution roots. The `initializeCollection(directory, manifest, { mode })` API accepts caller-supplied paths, and scenario runners receive a caller-supplied evidence root. Those capabilities grant no permission to use another root. No additional rehearsal or formal root is authorized by this register. A later authorization must explicitly name the canonical destination and controlling launcher or coordinator before it is added.
+
+Before each arm, the operator records the canonical checkout and comparison project, approved launcher or coordinator invocation, registered roots and enumeration result, intended collection and assignment, and current authorization. Compare the register with prior authorizations, durable execution records, the actual launcher path derivation and approved configuration. Enumerate the parent, classify every entry, and account for all collection manifests and ledgers. Check that no other launcher, checkout, project, coordinator, Driver or recovery process was used or remains active. An unexplained path, conflicting configuration, incomplete execution history, or unreadable root is a stop-all condition.
+
+Inspect each existing WP4 root with the read-only `node tools/experiments/formal-collection.mjs inspect <directory>` command. Check effective ledger state, unfinished starts, reset holds, controller/monitor settlement, ownership and outstanding operations. Record independently verified stable reset and settlement observations with time, source artifact references and digests. Reconciliation requires separate explicit authorization and the existing append-only operator record. Keep the original invalid outcome and consumed trial ID. After reconciliation, re-inspect all roots and record a separate authorization to resume the exact approved next assignment. An alternate launcher, session directory or root cannot clear a hold.
+
+| Observed condition | Decision |
+| --- | --- |
+| All registered collections safely complete, register proven complete, authorized intended next assignment, stable reset and operations independently verified | Safe to continue with the explicitly authorized assignment |
+| Unresolved `reset_blocked` collection | Stop all |
+| Interrupted or unfinished attempt | Stop all |
+| Pending or uncertain controller, monitor, lock or ownership state | Stop all |
+| Reconciled invalid attempt with preserved outcome, verified reset/settlement, no other hold and explicit resume authorization | Safe to continue with the explicitly authorized assignment |
+| Registered root unreadable, not enumerable, missing unexpectedly, or ambiguous | Stop all |
+| Configuration or execution history disagrees with the register | Stop all |
+| Attempted continuation through another session while a hold exists | Stop all |
+| Concurrent, unattended, or unauthorized launcher attempted | Stop all |
+
+Any future concurrency or unattended model requires separate approval and an enforced admission design. This procedure cannot prevent an independent process from bypassing it.
+
+## Runtime admission evidence
+
+The prospective `trigger_admission_limit_ns` is the conservative schedule horizon, while `trigger_admission_closure` records the parent observing closure. Historical S3 `trigger_admission_end_ns` was only a prospective limit. Driver lifecycle evidence distinguishes the last observed slot, last completion, drain bounds and process exit. A complete final-slot drain may precede the nominal horizon. Parent stop requests and worker closure observations are separate events. Worker closure records an observed local transition when available, not an assumed IPC delivery timestamp.
+
+The health-aware worker checks admission at lock entry and again before calling the original rollback operation, after the lock-held ownership and degradation checks. Closure that wins before the final gate prevents rollback and suppresses an actionable confirmation marker for that refused operation. Already-admitted operations retain ownership and may settle under the existing guard. The 30-second settlement deadline remains anchored to observed Driver finalization, and unresolved operations block normal cleanup and continuation.

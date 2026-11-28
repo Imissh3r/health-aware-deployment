@@ -51,3 +51,11 @@ Gate D must rehearse audit ingestion on actual runner output and confirm prospec
 ## Rehearsal reports
 
 WP5 accepts the dedicated WP4 `rehearsal` manifest and ledger. The `audit`, `inspect`, and `report` commands work with that directory at its recorded location. Rehearsal reports identify the nonformal session in the heading and provenance, and use `rehearsal-arms.json` for the individual inventory, metrics, outcomes, and safety state. They omit formal pair artifacts. Rehearsal trials are excluded from formal paired analysis even when the selected arms happen to include both workflows.
+
+## Runtime lifecycle and diagnostics
+
+New conventional traces retain a linked delay schedule, successful wait completion or wait failure, refusal or restoration invocation, and return. Expiry is an observed monotonic timestamp at or after the deadline. Its offset from the computed deadline is explicit. Expiry, invocation and return are attributed independently against the exclusive cutoff. An older trace with only the schedule and invocation has `legacy_not_recorded` expiry evidence. WP5 does not derive expiry from either of those events.
+
+New lifecycle summaries separate the prospective trigger limit from actual parent closure, monitor stop requests, and observed worker enforcement. The historical S3 `trigger_admission_end_ns` represented a limit. A historical report without the new lifecycle evidence has null lifecycle support. Driver drain bounds and final-slot evidence remain separate from process exit and the operation settlement deadline. A matched client outcome cannot establish reset or settled ownership.
+
+Structured diagnostics enrich the existing preflight `runner_error` event without adding an event to the pre-Driver failure sequence. Fields are bounded to the check or endpoint role, known deadline, expected and observed status/version, observed elapsed time, error category and failed predicate. Unavailable properties remain null. Response bodies, arbitrary error text and stderr are not diagnostic fields. The original five-event historical shape and Package A expected-absence criteria continue to apply.

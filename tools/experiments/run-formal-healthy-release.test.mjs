@@ -4,7 +4,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { runFormalHealthyRelease } from './run-formal-healthy-release.mjs';
+import { candidatePreflightChecks, monitorAdmission, preflightDiagnostic, runFormalHealthyRelease } from './run-formal-healthy-release.mjs';
+import { observeProxy } from '../controller/observe-proxy.mjs';
 
 const second = 1_000_000_000n;
 const base = 1_000n * second;
@@ -58,7 +59,7 @@ async function fixture(t, config = {}) {
       assert.deepEqual(['rate', 'duration', 'warmup', 'timeout', 'max-concurrency', 'max-lateness'].map(arg),
         ['5', '120', '5', '3000', '50', '200']);
       const runId = arg('run-id');
-      const finishAt = start + BigInt(config.finish ?? 120) * second;
+      const finishAt = start + BigInt(Math.round((config.finish ?? 120) * 1e9));
       if (!config.noNotification) {
         schedule(start + 20n, () => onMessage({ event: 'driver_start', run_id: runId, clock_alignment: projection }));
       }
@@ -72,7 +73,8 @@ async function fixture(t, config = {}) {
           timeout_ms: 3000, max_concurrency: 50, max_lateness_ms: 200
         };
         const duration = config.finish ?? 120;
-        const run = { run_id: runId, status: duration < 120 ? 'incomplete' : 'complete',
+        const complete = duration >= 120 || config.finalSlotDrain;
+        const run = { run_id: runId, status: complete ? 'complete' : 'incomplete',
           options, target_url: frozen.proxyUrl,
           clock_alignment: { ...projection,
             ...(config.badFinalClock && { start_before_ns: String(start - 11n) }),
@@ -81,7 +83,7 @@ async function fixture(t, config = {}) {
           } };
         writeFileSync(join(output, 'run.json'), JSON.stringify(run));
         const header = 'run_id,seq,scheduled_ms,dispatched_ms,completed_ms,dispatch_delay_ms,latency_ms,outcome,http_status,error_code,miss_reason,version,warmup';
-        const rows = Array.from({ length: duration * 5 }, (_, index) => {
+        const rows = Array.from({ length: complete ? 600 : duration * 5 }, (_, index) => {
           const ms = index * 200;
           const relative = start + BigInt(ms) * 1_000_000n - (deployAt ?? finishAt);
           const candidateBegins = config.earlyRegression ? 1_600_000_000n : second;
@@ -91,7 +93,7 @@ async function fixture(t, config = {}) {
           return [runId, index + 1, ms, ms, ms + 10, 0, 10, 'ok', 200, '', '', version, ms < 5000].join(',');
         });
         writeFileSync(join(output, 'requests.csv'), [header, ...rows].join('\n') + '\n');
-        finished.resolve({ exitCode: duration < 120 ? 1 : 0 });
+        finished.resolve({ exitCode: complete ? 0 : 1 });
       });
       return { finished: finished.promise, stop() { stopped = true; finished.resolve({ signal: 'SIGTERM' }); } };
     },
@@ -102,6 +104,7 @@ async function fixture(t, config = {}) {
     async deploy() {
       deployAt = now;
       trace.push(['deploy', now]);
+      if (config.deploymentDelay) await ops.waitUntil(now + BigInt(config.deploymentDelay) * second);
       if (config.deploymentTimeout) {
         const timedOut = Promise.withResolvers();
         schedule(now + 5n * second, () => {
@@ -142,6 +145,7 @@ async function fixture(t, config = {}) {
       if (config.observerFails) throw new Error('observer unavailable');
       trace.push(['probe', now]);
       const relative = now - deployAt;
+      if (config.delayedObserver && relative >= 5n * second) await ops.waitUntil(now + 75n * second);
       const regression = config.earlyRegression && relative >= 2n * second && relative < 4n * second;
       return success(state === owner && !regression ? '2.0.0' : '1.0.0');
     },
@@ -349,4 +353,135 @@ test('conventional cleanup timeout retains evidence and cannot certify restorati
   assert.equal(events.find(event => event.id === summary.cleanup.event.controller_event_id).timed_out, true);
   assert.equal(JSON.parse(await read('cleanup-controller.stdout.log')).status, 'RESTORED');
   assert.equal(await read('cleanup-controller.stderr.log'), 'restore diagnostics');
+});
+
+test('observed Driver exit prevents late promotion from starting a monitor', async t => {
+  const { summary, events, trace } = await fixture(t, { finish: 12, deploymentDelay: 10 });
+  assert.equal(summary.trigger_admission_closure.reason, 'driver_exit');
+  assert.equal(summary.trigger_admission_closure.source_event_id, summary.driver.id);
+  assert.equal(events.filter(event => event.event === 'trigger_admission_closed').length, 1);
+  assert.ok(!trace.some(([name]) => name === 'monitor'));
+  assert.equal(summary.driver_lifecycle.status, 'abnormal_or_incomplete');
+});
+
+test('normal final-slot drain closes admission before the prospective horizon', async t => {
+  const { summary, events, monitorStops } = await fixture(t, { finish: 119.9, finalSlotDrain: true, deploymentDelay: 2 });
+  assert.equal(summary.driver_lifecycle.status, 'normal_drain');
+  assert.equal(summary.driver_lifecycle.last_observed_scheduled_slot.seq, 600);
+  assert.ok(BigInt(summary.trigger_admission_closure.host_monotonic_ns) < BigInt(summary.trigger_admission_limit_ns));
+  assert.equal(events.filter(event => event.event === 'monitor_stop_requested').length, 1);
+  assert.equal(monitorStops, 1);
+});
+
+test('monitor admission orders closure against the final lock-held gate', async () => {
+  const marker = { event: 'locked_degradation_confirmed' };
+  for (const order of ['before_lock', 'during_confirmation', 'after_admission', 'horizon']) {
+    let now = 0n;
+    const closures = [];
+    const gate = monitorAdmission(10n, () => now, value => closures.push(value));
+    const takeLock = Promise.withResolvers();
+    const confirmed = Promise.withResolvers();
+    const owned = Promise.withResolvers();
+    const settlement = Promise.withResolvers();
+    const done = (async () => {
+      await takeLock.promise;
+      gate.check();
+      await confirmed.promise;
+      return gate.recover(() => {
+        owned.resolve();
+        return settlement.promise;
+      });
+    })();
+    if (order === 'before_lock') gate.close('parent_stop_received');
+    takeLock.resolve();
+    await Promise.resolve();
+    if (order === 'during_confirmation') gate.close('parent_stop_received');
+    if (order === 'horizon') now = 10n;
+    confirmed.resolve();
+    if (order === 'after_admission') {
+      await owned.promise;
+      gate.close('parent_stop_received');
+      settlement.resolve('settled');
+      assert.equal(await done, 'settled');
+      assert.equal(gate.allowsTiming(marker), true);
+    } else {
+      await assert.rejects(done, error => error === gate.denied);
+      assert.equal(gate.allowsTiming(marker), false);
+    }
+    gate.close('duplicate');
+    assert.equal(closures.length, 1);
+  }
+});
+
+test('diagnostic proxy observations are bounded and use exactly one mocked request', async () => {
+  for (const [status, version, error, category] of [
+    [503, null, null, null], [200, '2.0.0', null, null],
+    [null, null, new Error('private request text'), 'request_failed'],
+    [200, null, new SyntaxError('private body'), 'invalid_json'],
+    [200, null, new DOMException('private body', 'TimeoutError'), 'timeout']
+  ]) {
+    let calls = 0;
+    const observation = await observeProxy(1000, { diagnostics: true, request: async () => {
+      calls++;
+      if (status === null) throw error;
+      return { status, body: { cancel() {} }, async json() {
+        if (error) throw error;
+        return { version };
+      } };
+    } });
+    const diagnostic = preflightDiagnostic('stable_public_workload', 1000, observation, 'status_version', '1.0.0');
+    assert.equal(calls, 1);
+    assert.equal(diagnostic.actual_http_status, status);
+    assert.equal(diagnostic.actual_version, version);
+    assert.equal(diagnostic.error_category, category);
+    assert.match(diagnostic.elapsed_ns, /^\d+$/);
+    assert.doesNotMatch(JSON.stringify(diagnostic), /private/);
+  }
+  assert.deepEqual(preflightDiagnostic('candidate_workload', 1500, {
+    version: 'private-response', error_category: 'private-error', elapsed_ns: 'private-timing'
+  }, 'candidate_health_readiness_and_workload', '2.0.0'), {
+    check: 'candidate_workload', deadline_ms: 1500, failed_predicate: 'candidate_health_readiness_and_workload',
+    expected_http_status: 200, expected_version: '2.0.0', actual_http_status: null, actual_version: null,
+    elapsed_ns: null, error_category: null
+  });
+});
+
+test('candidate preflight enforces original checks and emits only bounded failure facts', () => {
+  const pass = ['/health', '/ready', '/api/work'].map((endpoint, index) =>
+    ({ endpoint, status: 200, version: index === 2 ? '2.0.0' : null }));
+  assert.deepEqual(candidatePreflightChecks(JSON.stringify(pass), '99'), pass);
+  for (const [index, observation, expected] of [
+    [0, { status: 503 }, 'candidate_health'],
+    [1, { status: null, error_category: 'request_failed' }, 'candidate_readiness'],
+    [2, { status: 200, version: '1.0.0' }, 'candidate_workload'],
+    [2, { status: 200, version: 'private-token', error_category: 'invalid_json' }, 'candidate_workload']
+  ]) {
+    const checks = structuredClone(pass);
+    Object.assign(checks[index], { elapsed_ns: '42' }, observation);
+    assert.throws(() => candidatePreflightChecks(JSON.stringify(checks), '99'), error => {
+      assert.equal(error.diagnostic.check, expected);
+      assert.equal(error.diagnostic.actual_http_status, observation.status);
+      assert.equal(error.diagnostic.elapsed_ns, '42');
+      assert.doesNotMatch(JSON.stringify(error.diagnostic), /private-token/);
+      return true;
+    });
+  }
+  assert.throws(() => candidatePreflightChecks('private body', '99'), error =>
+    error.diagnostic.error_category === 'invalid_json' && !JSON.stringify(error.diagnostic).includes('private body'));
+});
+
+test('Driver exit before startup notification closes admission without deployment', async t => {
+  const { summary, trace, events } = await fixture(t, { finish: 2, noNotification: true });
+  assert.equal(summary.trigger_admission_limit_ns, null);
+  assert.equal(summary.trigger_admission_closure.source_event_id, summary.driver.id);
+  assert.ok(!trace.some(([name]) => name === 'deploy'));
+  assert.equal(events.filter(event => event.event === 'trigger_admission_closed').length, 1);
+});
+
+test('monitor stop precedes a delayed observer finalization', async t => {
+  const { summary, events } = await fixture(t, { finish: 12, delayedObserver: true });
+  const stop = events.find(event => event.event === 'monitor_stop_requested');
+  assert.equal(stop.source_event_id, summary.trigger_admission_closure.id);
+  assert.ok(BigInt(stop.host_monotonic_ns) < BigInt(summary.observer.end.host_monotonic_ns));
+  assert.equal(summary.trigger_admission_closure.reason, 'driver_exit');
 });

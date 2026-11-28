@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { collectionEvidenceDirectory, openCollection, validateCollectionPlan } from './formal-collection.mjs';
-import { controllerResult, readWorkload } from './run-formal-healthy-release.mjs';
+import { controllerResult, driverLifecycle, preflightDiagnostic, readWorkload } from './run-formal-healthy-release.mjs';
 import { classifyWorkflowClient } from './workflow-client-classifier.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -116,14 +116,95 @@ function inventory(manifest, events) {
   return { pairs, rehearsalArms: rehearsal?.arms ?? [] };
 }
 
-function verifyEventSources(index, issue) {
-  const probes = [...index.values()].filter(event => event.event === 'external_probe');
+function validOperatorLifecycle(events, index, primary, summary) {
+  const types = ['operator_delay_scheduled', 'operator_delay_expired', 'operator_delay_wait_failed',
+    'operator_restore_not_invoked', 'operator_restore_invoked', 'operator_restore_returned'];
+  const lifecycle = events.filter(event => types.includes(event.event));
+  // Both evidence contracts permit only one operator-delay schedule per trial.
+  if (lifecycle.filter(event => event.event === 'operator_delay_scheduled').length > 1) return false;
+  const modern = lifecycle.some(event => event.event === 'operator_delay_expired' ||
+    event.event === 'operator_delay_wait_failed' || event.schedule_id != null || event.expiry_id != null ||
+    (event.event === 'operator_delay_scheduled' && event.deployment_id != null));
+  if (!modern) return true;
+
+  // The runner admits at most one conventional alert and schedules one action
+  // per trial. A second schedule or a detached action is therefore ambiguous.
+  const byType = types.map(type => lifecycle.filter(event => event.event === type));
+  if (byType.some(records => records.length > 1)) return false;
+  const [[schedule], [expiry], [failedWait], [refusal], [invocation], [returned]] = byType;
+  if (!schedule || Boolean(expiry) === Boolean(failedWait) || Boolean(refusal) === Boolean(invocation)) return false;
+
+  const deployment = events.find(event => event.event === 'deployment_returned')?.outcome;
+  const alert = index.get(schedule.alert_id);
+  const due = schedule.due_monotonic_ns;
+  const stamp = event => BigInt(event.host_monotonic_ns);
+  if (alert?.event !== 'external_alert' || deployment?.status !== 'SWITCHED' ||
+      typeof deployment.deployment_id !== 'string' || !deployment.deployment_id.trim() ||
+      schedule.deployment_id !== deployment.deployment_id || schedule.delay_ms !== 10_000 ||
+      !trialStamp.test(due ?? '') || BigInt(due) - stamp(alert) !== 10_000_000_000n ||
+      stamp(schedule) < stamp(alert) || !trialStamp.test(primary?.cutoff_ns ?? '')) return false;
+
+  const cutoff = BigInt(primary.cutoff_ns);
+  const wait = expiry ?? failedWait;
+  const action = refusal ?? invocation;
+  const attributed = event => event.post_cutoff_action === (stamp(event) >= cutoff) &&
+    event.after_primary_cutoff === event.post_cutoff_action;
+  if (![wait, action].every(event => event.schedule_id === schedule.id &&
+      event.alert_id === alert.id && event.deployment_id === schedule.deployment_id &&
+      event.due_monotonic_ns === due && attributed(event)) ||
+      stamp(wait) < stamp(schedule) || stamp(action) < stamp(wait)) return false;
+
+  const offset = stamp(wait) - BigInt(due);
+  if (expiry ? offset < 0n || wait.completion_minus_due_ns !== String(offset)
+    : !['cancelled', 'wait_failed', 'premature_completion', 'settlement_deadline'].includes(wait.reason) ||
+      (wait.reason === 'premature_completion' && (offset >= 0n || wait.completion_minus_due_ns !== String(offset)))) return false;
+  if ((action.expiry_id ?? null) !== (expiry?.id ?? null)) return false;
+  if (refusal) return !returned;
+  if (!expiry) return false;
+
+  const settlement = events.find(event => event.event === 'operations_settlement');
+  if (trialStamp.test(settlement?.deadline_ns ?? '') && stamp(invocation) >= BigInt(settlement.deadline_ns)) return false;
+  if (!returned) return settlement?.settled === false && summary?.execution?.operations_settled === false;
+  return returned.action_id === invocation.id && returned.expiry_id === expiry.id &&
+    returned.deployment_id === schedule.deployment_id && attributed(returned) && stamp(returned) >= stamp(invocation);
+}
+
+function verifyEventSources(index, issue, summary) {
+  const events = [...index.values()];
+  const probes = events.filter(event => event.event === 'external_probe');
+  const primary = events.find(event => event.event === 'fault_write_acknowledged' && event.cutoff_ns != null) ??
+    events.find(event => event.event === 'deployment_invoked');
+  if (!validOperatorLifecycle(events, index, primary, summary)) {
+    issue('inconsistent', 'operator_delay_lifecycle_conflict');
+  }
   const requirements = {
     external_alert: [500, '2.0.0'],
     candidate_externally_verified: [200, '2.0.0'],
     external_restoration_verified: [200, '1.0.0']
   };
   for (const event of index.values()) {
+    if (event.event === 'runner_error' && event.diagnostic != null) {
+      const info = event.diagnostic;
+      const check = {
+        stable_public_workload: [1000, 'stable_workload_status_and_version', '1.0.0', 200],
+        candidate_health: [1500, 'candidate_health_readiness_and_workload', null, 200],
+        candidate_readiness: [1500, 'candidate_health_readiness_and_workload', null, 200],
+        candidate_workload: [1500, 'candidate_health_readiness_and_workload', '2.0.0', 200],
+        proxy_binding: [10_000, 'frozen_proxy_binding', null, null],
+        stable_routing: [null, 'unowned_frozen_stable_route', null, null],
+        candidate_fault_flag: [10_000, 'candidate_fault_absent', null, null],
+        candidate_checks_command: [10_000, ['candidate_checks_command_success', 'candidate_check_output_parseable',
+          'candidate_health_readiness_and_workload'], null, null]
+      };
+      const contract = Object.hasOwn(check, info.check) ? check[info.check] : null;
+      if (!contract || ![contract[1]].flat().includes(info.failed_predicate) ||
+          !equal(info, preflightDiagnostic(info.check, contract[0], {
+            http_status: info.actual_http_status, version: info.actual_version, elapsed_ns: info.elapsed_ns,
+            error_category: info.error_category
+          }, info.failed_predicate, contract[2], contract[3]))) {
+        issue('inconsistent', 'runner_diagnostic_source_conflict');
+      }
+    }
     for (const key of ['source_sample_ids', 'sample_ids', 'source_sample_id', 'source_event_id', 'action_id',
       'alert_id', 'write_start_id', 'detection_event_id', 'fault_confirmation_id', 'deployment_event_id']) {
       const ids = ['source_sample_ids', 'sample_ids'].includes(key) ? event[key] ?? [] : [event[key]];
@@ -159,6 +240,22 @@ function verifyEventSources(index, issue) {
           BigInt(event.host_monotonic_ns) < BigInt(event.due_monotonic_ns)) {
         issue('inconsistent', 'operator_delay_source_conflict');
       }
+    }
+    if (event.event === 'trigger_admission_closed' && event.reason === 'driver_exit') {
+      const exit = index.get(event.source_event_id);
+      if (exit?.event !== 'driver_finished' || BigInt(event.host_monotonic_ns) < BigInt(exit.host_monotonic_ns)) {
+        issue('inconsistent', 'trigger_admission_source_conflict');
+      }
+    }
+    if (event.event === 'monitor_stop_requested') {
+      const close = index.get(event.source_event_id);
+      if (close?.event !== 'trigger_admission_closed' ||
+        BigInt(event.host_monotonic_ns) < BigInt(close.host_monotonic_ns)) issue('inconsistent', 'trigger_admission_source_conflict');
+    }
+    if (event.event === 'monitor_worker_admission_closed' &&
+      (!trialStamp.test(event.outcome?.occurred_monotonic_ns ?? '') ||
+       BigInt(event.outcome.occurred_monotonic_ns) > BigInt(event.host_monotonic_ns))) {
+      issue('inconsistent', 'trigger_admission_source_conflict');
     }
     if (['monitor_third_failure', 'monitor_locked_confirmation', 'automatic_restore_started'].includes(event.event)) {
       const source = index.get(event.source_event_id);
@@ -309,8 +406,10 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
       summary.workflow?.restore, summary.workflow?.restore_outcome, summary.observer?.stable_verification,
       summary.observer?.verification, summary.preparation?.acknowledgment, summary.preparation?.confirmation,
       summary.deployment_invocation, summary.fault_write_started, summary.candidate_verified,
-      summary.workflow?.locked_confirmation, summary.workflow?.third_failure, summary.execution?.error]) reference(event, 'summary_event_conflict');
-    verifyEventSources(eventIndex, issue);
+      summary.workflow?.locked_confirmation, summary.workflow?.third_failure, summary.execution?.error,
+      summary.trigger_admission_closure, summary.driver_lifecycle ? summary.execution?.driver ?? summary.driver : null
+    ]) reference(event, 'summary_event_conflict');
+    verifyEventSources(eventIndex, issue, summary);
     const deployment = [...eventIndex.values()].find(event => event.event === 'deployment_returned');
     if (deployment) {
       if (deployment.outcome?.status && deployment.outcome.status !== summary.workflow?.deployment) {
@@ -427,6 +526,10 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
         };
         const replay = derive({});
         if (!equal(replay, classifier.result)) issue('inconsistent', 'classifier_replay_conflict');
+        else if (summary?.driver_lifecycle && !equal(summary.driver_lifecycle,
+          driverLifecycle(replay, summary.execution?.driver ?? summary.driver))) {
+          issue('inconsistent', 'driver_lifecycle_summary_conflict');
+        }
         else if ((summary?.workflow?.recovery && !equal(summary.workflow.recovery, replay.recovery)) ||
           (summary?.workflow?.prevention && !equal(summary.workflow.prevention, replay.prevention))) {
           issue('inconsistent', 'summary_classifier_conflict');

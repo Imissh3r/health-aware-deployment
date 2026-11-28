@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { generateCollectionManifest, generateRehearsalManifest, initializeCollection, openCollection } from './formal-collection.mjs';
-import { readWorkload } from './run-formal-healthy-release.mjs';
+import { preflightDiagnostic, readWorkload } from './run-formal-healthy-release.mjs';
+import { runFormalPostRolloutDegradation } from './run-formal-post-rollout-degradation.mjs';
 import { classifyWorkflowClient } from './workflow-client-classifier.mjs';
 import { analyzeWorkflowCollection, writeWorkflowReports } from './analyze-workflow-collection.mjs';
 
@@ -104,23 +105,51 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
   }) : undefined;
   const locked = receipt ? at('monitor_locked_confirmation', detectAt, { source_event_id: receipt.id }) : undefined;
   const restoreOwner = Object.hasOwn(config, 'restoreOwner') ? config.restoreOwner : command.deployment_id;
+  const delayLinks = alert && (config.operatorLifecycle || config.legacySchedule) ? {
+    alert_id: alert.id, due_monotonic_ns: String(base + BigInt(detectAt + 10) * S),
+    ...(config.operatorLifecycle && { deployment_id: restoreOwner })
+  } : null;
+  const scheduleFields = { ...delayLinks, delay_ms: 10_000, after_primary_cutoff: false };
+  const schedule = delayLinks ? at('operator_delay_scheduled', detectAt, scheduleFields) : null;
+  if (schedule && config.duplicateSchedule) at('operator_delay_scheduled', detectAt + 0.001, scheduleFields);
+  const cutoffFields = { post_cutoff_action: false, after_primary_cutoff: false };
+  const waitLinks = schedule ? { ...delayLinks, schedule_id: schedule.id, ...cutoffFields } : null;
+  const expiry = config.operatorLifecycle && schedule && !config.failedWait ? at('operator_delay_expired', detectAt + 10, {
+    ...waitLinks, completion_minus_due_ns: '0'
+  }) : null;
+  if (schedule && (config.failedWait || config.conflictingWait)) {
+    at('operator_delay_wait_failed', detectAt + 10, { ...waitLinks, reason: 'wait_failed' });
+  }
+  const refusal = schedule && config.refusal ? at('operator_restore_not_invoked', restoreAt, {
+    ...waitLinks, expiry_id: expiry?.id ?? null, reason: 'fixture refusal'
+  }) : null;
   const restore = exposed && !config.noRestore ? at(arm === 'H' ? 'automatic_restore_started' : 'operator_restore_invoked',
     restoreAt, { role: 'normal_workflow_restore', deployment_id: restoreOwner, ...(receipt && { source_event_id: receipt.id }),
-      ...(alert && { alert_id: alert.id, due_monotonic_ns: String(base + BigInt(detectAt + 10) * S) }) }) : null;
+      ...(alert && { alert_id: alert.id, due_monotonic_ns: String(base + BigInt(detectAt + 10) * S) }),
+      ...(expiry && { schedule_id: config.omitScheduleLink ? undefined : schedule.id,
+        expiry_id: config.omitExpiryLink ? undefined : expiry.id, ...cutoffFields }) }) : null;
   const monitorReports = arm === 'H' && config.monitor ? config.monitor.map((status, index) =>
     at('monitor_report', restoreAt + 1 + index, { outcome: { status, deployment_id: command.deployment_id } })) : [];
   const monitorStatus = arm === 'H' && config.monitor ? at('monitor_worker_status', 120, {
     outcome: { status: monitorReports.at(-1)?.outcome.status ?? 'ADMISSION_CLOSED' }
   }) : undefined;
   const restoreReturned = arm === 'C' && restore && config.conventionalReturn ? at('operator_restore_returned',
-    restoreAt + 1, { action_id: restore.id, outcome: {
+    restoreAt + 1, { action_id: config.omitReturnAction ? undefined : restore.id,
+      ...(expiry && { expiry_id: config.omitReturnExpiry ? undefined : expiry.id,
+        deployment_id: restoreOwner, ...cutoffFields }),
+      outcome: {
       status: config.returnStatus ?? 'RESTORED', deployment_id: config.omitReturnOwner ? undefined : restoreOwner
     } }) : undefined;
+  if (config.duplicateReturn && restoreReturned) {
+    const { id, event, host_monotonic_ns, ...fields } = restoreReturned;
+    at(event, restoreAt + 2, fields);
+  }
   const rejected = prevention ? at('promotion_rejected', 6.1) : undefined;
   const stableContinuity = prevention ? at('stable_continuity_verified', 66) : undefined;
   at('driver_clock_reconciliation', 120.1, { passed: true });
+  if (config.unsettled) at('operations_settlement', 150, { settled: false, deadline_ns: String(base + 150n * S) });
   if (config.cleanupAt !== undefined) at('cleanup_restore_invoked', config.cleanupAt, { role: 'cleanup_restore' });
-  const reset = at('reset_verified', 121, { evidence: { synthetic: true } });
+  const reset = config.unsettled ? null : at('reset_verified', 121, { evidence: { synthetic: true } });
   writeFileSync(join(directory, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n');
   const raw = join(directory, runId);
   mkdirSync(raw);
@@ -157,8 +186,9 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
     arm, scenario, runId, trialId, directory, origin: origin ?? null, classifier: 'classifier.json',
     validity: config.invalid ? { status: 'invalid', issues: ['setup_or_clock_invalid'] }
       : config.review ? { status: 'needs_review', issues: ['observer_coverage_incomplete'] } : { status: 'valid', issues: [] },
+    ...(config.unsettled && { execution: { operations_settled: false } }),
     workflow: { deployment: config.omitDeploymentOwner ? 'UNKNOWN' : deploymentStatus,
-      alert, locked_confirmation: locked, restore, restore_outcome: restoreReturned,
+      alert, locked_confirmation: locked, restore, restore_outcome: restoreReturned ?? refusal ?? undefined,
       monitor_status: monitorStatus,
       ...(scenario === 'S1' ? { monitor_outcomes: monitorReports.map(event => ({ id: event.id, status: event.outcome.status })) }
         : { monitor_reports: monitorReports }),
@@ -172,8 +202,8 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
       fault_stage_reason: origin ? null : 'deployment_failure', fault_write_started: writeStart,
       deployment_invocation: deployment, preparation: { acknowledgment: origin ?? null } }),
     ...(confirmation && { preparation: { confirmation } }),
-    metrics: { client_coverage: { primary_covered: true } }, cleanup: { status: 'completed' },
-    reset: { status: 'verified', event: reset }, nextArmAllowed: true
+    metrics: { client_coverage: { primary_covered: true } }, cleanup: { status: config.unsettled ? 'blocked' : 'completed' },
+    reset: reset ? { status: 'verified', event: reset } : { status: 'unverified' }, nextArmAllowed: !config.unsettled
   };
   const stored = JSON.parse(JSON.stringify(outcome));
   write(join(directory, 'summary.json'), stored);
@@ -322,6 +352,133 @@ test('conventional restore ownership is checked against the switch even without 
       assert.deepEqual(conventional.metrics.recovery_time.value, baseline.metrics.recovery_time.value, sample.name);
     }
   }
+});
+
+test('WP5 audits observed timer expiry without inferring it for legacy traces', async t => {
+  const lab = fixture(t, (scenario, { trialId }) => ({ conventionalReturn: true,
+    operatorLifecycle: scenario === 'S2' && trialId.includes('p02-') }));
+  await lab.run(20);
+  const [legacy, modern] = lab.report().pairs.filter(pair => pair.scenario === 'S2');
+  const old = arm(legacy, 'C');
+  const current = arm(modern, 'C');
+  assert.equal(old.supporting.operatorDelayLifecycle, null);
+  assert.equal(current.supporting.operatorDelayLifecycle.expiryEvidence, 'separate_observation_contract');
+  assert.equal(current.supporting.operatorDelayLifecycle.milestones[1].kind, 'operator_delay_expired');
+  assert.equal(current.supporting.restoreOutcome, 'RESTORED');
+  const file = join(lab.root, current.evidenceRef, 'events.jsonl');
+  const events = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+  events.find(event => event.event === 'operator_delay_expired').completion_minus_due_ns = '1';
+  writeFileSync(file, events.map(event => JSON.stringify(event)).join('\n') + '\n');
+  const report = lab.report();
+  assert.equal(report.audit.status, 'trial_integrity_issues');
+  assert.deepEqual(report.audit.trials.find(trial => trial.trialId === current.trialId).issues,
+    [{ status: 'inconsistent', code: 'operator_delay_lifecycle_conflict' }]);
+});
+
+test('WP5 validates the modern operator action as a lifecycle', async t => {
+  const rejected = [
+    ['failed wait followed by legacy-shaped invocation and return', { failedWait: true }],
+    ['refusal and invocation for the same action', { refusal: true }],
+    ['invocation missing schedule linkage', { omitScheduleLink: true }],
+    ['invocation missing expiry linkage', { omitExpiryLink: true }],
+    ['return missing invocation linkage', { omitReturnAction: true }],
+    ['return missing expiry linkage', { omitReturnExpiry: true }],
+    ['conflicting expiry and wait failure', { conflictingWait: true }],
+    ['duplicate terminal return', { duplicateReturn: true }]
+  ];
+  const lab = fixture(t, (scenario, { trialId, arm: label }) => scenario === 'S2' && label === 'C'
+    ? { operatorLifecycle: true, conventionalReturn: true, ...rejected[Number(trialId.match(/-p(\d+)-/)[1]) - 1][1] } : {});
+  await lab.run(32);
+  const report = lab.report();
+  assert.equal(report.audit.status, 'trial_integrity_issues');
+  const pairs = report.pairs.filter(pair => pair.scenario === 'S2');
+  for (const [i, [name, config]] of rejected.entries()) {
+    const pair = pairs[i];
+    const conventional = arm(pair, 'C');
+    const audit = report.audit.trials.find(trial => trial.trialId === conventional.trialId);
+    const codes = ['operator_delay_lifecycle_conflict'];
+    if (config.omitReturnAction) codes.push('supporting_restore_source_conflict');
+    assert.deepEqual(audit.issues, codes.map(code => ({ status: 'inconsistent', code })), name);
+    assert.equal(conventional.supporting, null, name);
+    assert.equal(conventional.metrics.recovery_time.status, 'invalid', name);
+    assert.equal(pair.acceptedAttemptId, null, name);
+    assert.equal(conventional.accepted, false, name);
+  }
+});
+
+test('WP5 enforces a single operator schedule under either evidence contract', async t => {
+  const cases = [
+    [{}, null],
+    [{ legacySchedule: true }, 'legacy_not_recorded'],
+    [{ legacySchedule: true, duplicateSchedule: true }, false],
+    [{ operatorLifecycle: true, duplicateSchedule: true }, false],
+    [{ operatorLifecycle: true }, 'separate_observation_contract']
+  ];
+  const lab = fixture(t, (scenario, { trialId, arm: label }) => scenario === 'S2' && label === 'C'
+    ? { conventionalReturn: true, ...cases[Number(trialId.match(/-p(\d+)-/)[1]) - 1][0] } : {});
+  await lab.run(26);
+  const report = lab.report();
+  assert.equal(report.audit.status, 'trial_integrity_issues');
+  const pairs = report.pairs.filter(pair => pair.scenario === 'S2');
+  for (const [i, [config, expected]] of cases.entries()) {
+    const pair = pairs[i];
+    const conventional = arm(pair, 'C');
+    const audit = report.audit.trials.find(trial => trial.trialId === conventional.trialId);
+    const events = readFileSync(join(lab.root, conventional.evidenceRef, 'events.jsonl'), 'utf8')
+      .trimEnd().split('\n').map(JSON.parse);
+    const schedules = events.filter(event => event.event === 'operator_delay_scheduled');
+    assert.equal(new Set(schedules.map(event => event.id)).size, config.duplicateSchedule ? 2 : expected === null ? 0 : 1);
+    if (config.legacySchedule) {
+      assert.ok(schedules.every(event => !Object.hasOwn(event, 'deployment_id') &&
+        !Object.hasOwn(event, 'schedule_id') && !Object.hasOwn(event, 'expiry_id')));
+      assert.ok(events.every(event => event.event !== 'operator_delay_expired'));
+    }
+    if (expected === false) {
+      assert.deepEqual(audit.issues, [{ status: 'inconsistent', code: 'operator_delay_lifecycle_conflict' }]);
+      assert.equal(conventional.supporting, null);
+      assert.equal(conventional.metrics.recovery_time.status, 'invalid');
+      assert.equal(conventional.metrics.recovery_success.status, 'invalid');
+      assert.equal(conventional.accepted, false);
+      assert.equal(pair.acceptedAttemptId, null);
+    } else {
+      assert.deepEqual(audit.issues, []);
+      assert.equal(conventional.supporting.operatorDelayLifecycle?.expiryEvidence ?? null, expected);
+      assert.equal(conventional.supporting.restoreOutcome, 'RESTORED');
+      assert.equal(conventional.metrics.recovery_time.status, 'observed');
+      assert.ok(pair.acceptedAttemptId);
+    }
+  }
+});
+
+test('WP5 distinguishes refusal, failed return and incomplete restoration', async t => {
+  const scenarios = [
+    { refusal: true, noRestore: true },
+    { failedWait: true, refusal: true, noRestore: true },
+    { conventionalReturn: true, returnStatus: 'FAILED' },
+    {}, // Settled outcome cannot silently omit a return.
+    { unsettled: true }
+  ];
+  const lab = fixture(t, (scenario, { trialId, arm: label }) => scenario === 'S2' && label === 'C'
+    ? { operatorLifecycle: true, ...scenarios[Number(trialId.match(/-p(\d+)-/)[1]) - 1] } : {});
+  const finalPair = lab.manifest.pairs.filter(pair => pair.scenario === 'S2')[4];
+  await lab.run(25 + finalPair.original.arms.findIndex(trial => trial.arm === 'C'));
+  const report = lab.report();
+  const pairs = report.pairs.filter(pair => pair.scenario === 'S2');
+  for (const [i, expected] of ['recorded_refusal', 'recorded_refusal', 'recorded_outcome',
+    null, 'outcome_unavailable'].entries()) {
+    const conventional = arm(pairs[i], 'C');
+    const audit = report.audit.trials.find(trial => trial.trialId === conventional.trialId);
+    if (expected === null) {
+      assert.deepEqual(audit.issues, [{ status: 'inconsistent', code: 'operator_delay_lifecycle_conflict' }]);
+      assert.equal(conventional.supporting, null);
+      continue;
+    }
+    assert.deepEqual(audit.issues, []);
+    assert.equal(conventional.validity.status, 'valid');
+    assert.equal(conventional.supporting.restoration.status, expected);
+    assert.equal(conventional.supporting.restoreOutcome, i === 2 ? 'FAILED' : null);
+  }
+  assert.equal(report.audit.collectionState, 'reset_blocked');
 });
 
 test('S1 monitor references preserve refusal and termination and reject a conflicting source', async t => {
@@ -513,7 +670,7 @@ test('selected rehearsal arms retain provenance, safety holds and raw evidence w
   assert.throws(() => openCollection(root), /seed/);
 });
 
-function preflightFailureFixture(t) {
+function preflightFailureFixture(t, { deferOutcome = false } = {}) {
   const parent = mkdtempSync(join(tmpdir(), 'wp5-preflight-fixture-'));
   t.after(() => rmSync(parent, { recursive: true, force: true }));
   const root = join(parent, 'collection');
@@ -527,7 +684,7 @@ function preflightFailureFixture(t) {
   const collection = openCollection(root, { expectedMode: 'rehearsal' });
   const { manifestHash } = collection.inspect();
   const directory = join(root, 'rehearsal-evidence', trial.trialId);
-  mkdirSync(directory, { recursive: true });
+  if (!deferOutcome) mkdirSync(directory, { recursive: true });
   const { scenario, arm, trialId, driverRunId: runId } = trial;
   const events = [
     { event: 'trial_started', scenario, arm, trialId, runId, frozen: environment },
@@ -559,9 +716,47 @@ function preflightFailureFixture(t) {
     ledger(2, { type: 'outcome', trialId, startedAt: 1, outcomeRef, outcome: summary });
   };
   ledger(1, { type: 'start', trial, evidencePath: directory, pid: process.pid, host: hostname() });
-  publish();
-  return { root, parent, collection, directory, runId, summary, events, classifier, publish };
+  if (!deferOutcome) publish();
+  return { root, parent, collection, directory, runId, summary, events, classifier, publish, trial, environment, ledger };
 }
+
+test('actual S3 preflight error preserves the five-event WP5 contract with bounded diagnostics', async t => {
+  const lab = preflightFailureFixture(t, { deferOutcome: true });
+  let at = base;
+  const diagnostic = preflightDiagnostic('stable_public_workload', 1000, {
+    http_status: 200, version: 'private body', error_category: 'invalid_json', elapsed_ns: '120'
+  }, 'stable_workload_status_and_version', '1.0.0');
+  const outcome = await runFormalPostRolloutDegradation({ ...lab.trial, frozen: lab.environment,
+    evidenceRoot: join(lab.root, 'rehearsal-evidence') }, {
+    now: () => at++,
+    waitUntil: () => new Promise(() => {}),
+    preflight() { throw Object.assign(new Error('Stable public workload check failed'), { diagnostic }); },
+    startDriver() { assert.fail('Driver must not start'); }
+  });
+  const events = readFileSync(join(lab.directory, 'events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.map(event => event.event), ['trial_started', 'runner_error', 'fault_stage_not_reached',
+    'operations_settlement', 'driver_clock_reconciliation']);
+  assert.deepEqual(events[1], outcome.execution.error);
+  assert.deepEqual(events[1].diagnostic, diagnostic);
+  assert.doesNotMatch(JSON.stringify(events[1]), /private body/);
+  assert.equal(events[4].passed, false);
+  lab.ledger(2, { type: 'outcome', trialId: lab.trial.trialId, startedAt: 1,
+    outcomeRef: join(lab.directory, 'summary.json'), outcome });
+  const report = analyzeWorkflowCollection(lab.root);
+  assert.equal(report.audit.status, 'provenance_unverifiable');
+  assert.equal(report.audit.collectionState, 'reset_blocked');
+  const [audit] = report.audit.trials;
+  assert.equal(audit.classifierReplay, 'not_run_pre_driver');
+  assert.equal(audit.clockVerified, false);
+  assert.deepEqual(driverFiles(audit).map(file => file.status), ['not_produced', 'not_produced']);
+  const [arm] = report.rehearsalArms;
+  assert.equal(arm.validity.status, 'invalid');
+  assert.equal(arm.accepted, false);
+  assert.deepEqual(arm.safety, { cleanup: 'blocked', reset: 'unverified', nextArmAllowed: false });
+  assert.equal(Object.keys(arm.metrics).length, 6);
+  assert.ok(Object.values(arm.metrics).every(metric => metric.status === 'invalid' &&
+    metric.reason === 'preflight_failed_before_driver' && !Object.hasOwn(metric, 'value')));
+});
 
 const driverFiles = audit => audit.artifacts.filter(file => /\/(run\.json|requests\.csv)$/.test(file.path));
 

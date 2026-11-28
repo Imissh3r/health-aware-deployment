@@ -23,6 +23,63 @@ const ns = value => typeof value === 'string' && /^\d+$/.test(value);
 const safeName = value => typeof value === 'string' && /^[\w-][\w.-]*$/.test(value);
 const clear = state => state?.deployment_id === null && state.pending_deployment_id === null;
 
+export function preflightDiagnostic(check, deadlineMs, observation, predicate, expectedVersion = null,
+  expectedStatus = 200) {
+  const version = observation?.version;
+  return {
+    check, deadline_ms: deadlineMs, failed_predicate: predicate,
+    expected_http_status: expectedStatus, expected_version: expectedVersion,
+    actual_http_status: Number.isInteger(observation?.http_status) ? observation.http_status : null,
+    actual_version: typeof version === 'string' && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(version) ? version : null,
+    elapsed_ns: ns(observation?.elapsed_ns) ? observation.elapsed_ns : null,
+    error_category: ['timeout', 'invalid_json', 'request_failed', 'body_read_failed', 'command_failed']
+      .includes(observation?.error_category) ? observation.error_category : null
+  };
+}
+
+function rejectPreflight(reason, diagnostic) {
+  throw Object.assign(new Error(reason), { diagnostic });
+}
+
+export function candidatePreflightChecks(stdout, elapsedNs) {
+  let checks;
+  try { checks = JSON.parse(stdout); }
+  catch { rejectPreflight('Candidate check output was not valid JSON',
+    preflightDiagnostic('candidate_checks_command', 10_000, {
+      elapsed_ns: elapsedNs, error_category: 'invalid_json'
+    }, 'candidate_check_output_parseable', null, null)); }
+  if (!Array.isArray(checks) || checks.length !== 3 || checks.some(check => check?.status !== 200 || check.error_category) ||
+      checks[2].endpoint !== '/api/work' || checks[2].version !== '2.0.0') {
+    const failed = Array.isArray(checks) ? checks.find(check => check?.status !== 200 || check.error_category) ?? checks[2] : null;
+    const check = new Map([['/health', 'candidate_health'], ['/ready', 'candidate_readiness'],
+      ['/api/work', 'candidate_workload']]).get(failed?.endpoint);
+    rejectPreflight('Candidate preflight did not verify healthy version 2.0.0',
+      preflightDiagnostic(check ?? 'candidate_checks_command', check ? 1500 : 10_000,
+        { ...failed, http_status: failed?.status }, 'candidate_health_readiness_and_workload',
+        check === 'candidate_workload' ? '2.0.0' : null, check ? 200 : null));
+  }
+  return checks.map(({ endpoint, status, version }) => ({ endpoint, status, version }));
+}
+
+export function driverLifecycle(classification, driverExit) {
+  const { trace, execution, configuration, requestIntegrity } = classification;
+  const rows = trace.rows ?? [];
+  const lastSlot = rows.at(-1);
+  const completions = rows.filter(row => row.completion_time).map(row => row.completion_time);
+  const latest = i => completions.reduce((max, range) => BigInt(range[i]) > BigInt(max) ? range[i] : max, completions[0][i]);
+  const failed = (driverExit?.execution?.exit_code ?? driverExit?.exitCode) !== 0;
+  return {
+    process_exit_event_id: driverExit?.id ?? null,
+    schedule_horizon_ns: trace.scheduleHorizon ?? null,
+    last_observed_scheduled_slot: lastSlot ? { seq: lastSlot.seq, bounds_ns: lastSlot.scheduled_time } : null,
+    last_observed_completion_ns: completions.length ? [latest(0), latest(1)] : null,
+    driver_drain_ns: trace.drainEnd ?? null,
+    status: !driverExit ? 'unavailable' : failed || execution.reportedStatus === 'incomplete' ? 'abnormal_or_incomplete'
+      : execution.status === 'complete' && configuration.status === 'compliant' &&
+        requestIntegrity.status === 'complete' ? 'normal_drain' : 'unverified'
+  };
+}
+
 async function waitUntil(deadline, signal) {
   for (let remaining = deadline - process.hrtime.bigint(); remaining > 0n;
     remaining = deadline - process.hrtime.bigint()) {
@@ -147,6 +204,18 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
   let monitor;
   let monitorStatus = null;
   let closedAdmission = false;
+  const admissionTimer = new AbortController();
+  let admissionClosure;
+  function closeAdmission(reason, source) {
+    if (closedAdmission) return;
+    closedAdmission = true;
+    admissionTimer.abort();
+    admissionClosure = record('trigger_admission_closed', { reason, source_event_id: source?.id ?? null });
+    if (monitor) {
+      record('monitor_stop_requested', { source_event_id: admissionClosure.id });
+      monitor.stop();
+    }
+  }
   let deployTask;
   let deployExit = null;
   let executionError = null;
@@ -209,6 +278,7 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
     });
     const driverDone = driver.finished.then(result => {
       driverExit = record('driver_finished', capture('driver', result));
+      closeAdmission('driver_exit', driverExit);
       return driverExit;
     });
     driver = { ...driver, finished: driverDone };
@@ -231,6 +301,9 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
     bracket = clock;
     horizon = BigInt(bracket.start_before_ns) + DURATION;
     const latestHorizon = BigInt(bracket.start_after_ns) + DURATION;
+    void ops.waitUntil(horizon, admissionTimer.signal).then(() => {
+      if (ops.now() >= horizon) closeAdmission('prospective_limit_reached');
+    }, () => { if (!admissionTimer.signal.aborted) closeAdmission('admission_timer_failed'); });
     const warm = BigInt(bracket.start_after_ns) + WARMUP;
     const warmupTimer = new AbortController();
     try {
@@ -273,6 +346,7 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
               if (report.type === 'timing') recordTiming(report.value);
               else if (report.type === 'report') monitorReports.push(record('monitor_report', { outcome: report.value }));
               else if (report.type === 'status') record('monitor_worker_status', { outcome: report.value });
+              else if (report.type === 'admission') record('monitor_worker_admission_closed', { outcome: report.value });
             });
             monitor.finished = monitor.finished.then(result => {
               monitorSettled = true;
@@ -296,7 +370,7 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
     record('primary_cutoff_observed', { cutoff_ns: cutoff.toString() });
     await driverDone;
   } catch (error) {
-    executionError = record('runner_error', { reason: message(error) });
+    executionError = record('runner_error', { reason: message(error), ...(error?.diagnostic && { diagnostic: error.diagnostic }) });
     if (!origin) driver?.stop();
   }
 
@@ -307,8 +381,7 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
   // Closing admission leaves any recovery already admitted under the routing lock to settle.
   const settlementTimer = new AbortController();
   const settlementDeadline = (driverExit ? time(driverExit) : ops.now()) + SETTLEMENT;
-  closedAdmission = true;
-  monitor?.stop();
+  if (driver) closeAdmission('runner_finalization', driverExit);
   const settled = (async () => {
     await deployTask;
     await monitor?.finished;
@@ -418,6 +491,8 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
   const result = {
     scenario: 'S1', arm, trialId, runId, directory, start, origin, run_status: executionError ? 'incomplete' : 'completed',
     execution_error: executionError, controller: deployExit, driver: driverExit, monitor: monitorStatus,
+    trigger_admission_limit_ns: horizon?.toString() ?? null, trigger_admission_closure: admissionClosure ?? null,
+    driver_lifecycle: driverLifecycle(classification, driverExit),
     observer: { status: observerError ? 'failed' : observerEnd ? 'finished' : 'not_started', end: observerEnd,
       error: observerError, first_candidate: firstExternalCandidate, verification: externalVerification,
       primary_covered: externalCovered },
@@ -499,33 +574,54 @@ export function liveAdapters(frozen) {
   const probeSource = `
     const checks = [];
     for (const endpoint of ['/health', '/ready', '/api/work']) {
-      const response = await fetch('http://127.0.0.1:3000' + endpoint,
-        { signal: AbortSignal.timeout(1500), redirect: 'manual' });
-      const body = await response.json();
-      checks.push({ endpoint, status: response.status, version: body.version ?? null });
+      const start = process.hrtime.bigint();
+      const signal = AbortSignal.timeout(1500);
+      let status = null;
+      try {
+        const response = await fetch('http://127.0.0.1:3000' + endpoint, { signal, redirect: 'manual' });
+        status = response.status;
+        const body = await response.json();
+        checks.push({ endpoint, status, version: body.version ?? null, elapsed_ns: String(process.hrtime.bigint() - start) });
+      } catch (error) {
+        checks.push({ endpoint, status, elapsed_ns: String(process.hrtime.bigint() - start),
+          error_category: signal.aborted ? 'timeout' : error instanceof SyntaxError ? 'invalid_json'
+            : status === null ? 'request_failed' : 'body_read_failed' });
+        break;
+      }
     }
     console.log(JSON.stringify(checks));
   `;
   async function reset() {
+    const bindingStarted = now();
     const binding = await command('docker', [...compose, 'port', 'nginx', '80'], 10_000);
-    if (binding.exitCode !== 0 || binding.stdout.trim() !== url.host) throw new Error('Frozen proxy binding check failed');
+    if (binding.exitCode !== 0 || binding.stdout.trim() !== url.host) rejectPreflight('Frozen proxy binding check failed',
+      preflightDiagnostic('proxy_binding', 10_000, {
+        elapsed_ns: String(now() - bindingStarted), error_category: binding.exitCode !== 0 ? 'command_failed' : null
+      }, 'frozen_proxy_binding', null, null));
     const state = routing.readRoutingState();
     const stableConfig = sha256(nginx.readRuntimeConfig());
-    if (!clear(state) || stableConfig !== frozen.stableConfigSha256) throw new Error('Stable routing state or config check failed');
-    const publicRoute = await observeProxy(1000, { url: url.href });
-    if (!stable(publicRoute)) throw new Error('Stable public workload did not return HTTP 200 / 1.0.0');
+    if (!clear(state) || stableConfig !== frozen.stableConfigSha256) rejectPreflight('Stable routing state or config check failed',
+      preflightDiagnostic('stable_routing', null, null, 'unowned_frozen_stable_route', null, null));
+    const observed = await observeProxy(1000, { url: url.href, diagnostics: true });
+    if (!stable(observed)) rejectPreflight('Stable public workload did not return HTTP 200 / 1.0.0',
+      preflightDiagnostic('stable_public_workload', 1000, observed, 'stable_workload_status_and_version', '1.0.0'));
+    const publicRoute = { http_status: observed.http_status, version: observed.version };
+    const faultStarted = now();
     const fault = await command('docker', [...compose, 'exec', '-T', 'candidate', 'sh', '-eu', '-c',
       'test -n "$WORKLOAD_FAULT_FILE"; test ! -e "$WORKLOAD_FAULT_FILE"'], 10_000);
-    if (fault.exitCode !== 0) throw new Error('Candidate workload fault state could not be verified clear');
+    if (fault.exitCode !== 0) rejectPreflight('Candidate workload fault state could not be verified clear',
+      preflightDiagnostic('candidate_fault_flag', 10_000, { elapsed_ns: String(now() - faultStarted) },
+        'candidate_fault_absent', null, null));
+    const probeStarted = now();
     const probes = await command('docker', [...compose, 'exec', '-T', 'candidate',
       'node', '--input-type=module', '-e', probeSource], 10_000);
-    if (probes.exitCode !== 0) throw new Error('Candidate health, dependency or workload check failed');
-    const checks = JSON.parse(probes.stdout);
-    if (checks.length !== 3 || checks.some(check => check.status !== 200) ||
-        checks[2].endpoint !== '/api/work' || checks[2].version !== '2.0.0') {
-      throw new Error('Candidate preflight did not verify healthy version 2.0.0');
-    }
-    return { state, stable_config_sha256: stableConfig, public_route: publicRoute, candidate_checks: checks, proxy_binding: url.host };
+    if (probes.exitCode !== 0) rejectPreflight('Candidate health, dependency or workload check failed',
+      preflightDiagnostic('candidate_checks_command', 10_000, {
+        elapsed_ns: String(now() - probeStarted), error_category: 'command_failed'
+      }, 'candidate_checks_command_success', null, null));
+    const checks = candidatePreflightChecks(probes.stdout, String(now() - probeStarted));
+    return { state, stable_config_sha256: stableConfig, public_route: publicRoute,
+      candidate_checks: checks, proxy_binding: url.host };
   }
   return {
     now, waitUntil,
@@ -598,40 +694,69 @@ export function liveAdapters(frozen) {
   };
 }
 
+// The final gate runs inside the routing lock after confirmation, immediately before recovery.
+export function monitorAdmission(horizon, now, reportClosure) {
+  let closed = false;
+  let admittedRecovery = false;
+  const denied = new Error('Monitor admission closed');
+  function close(reason, at = now()) {
+    if (closed) return;
+    closed = true;
+    reportClosure({ reason, occurred_monotonic_ns: String(at) });
+  }
+  function check() {
+    const at = now();
+    if (at >= horizon) close('prospective_limit_reached', at);
+    if (closed) throw denied;
+  }
+  return { close, check, denied,
+    recover(operation, ...args) {
+      check();
+      admittedRecovery = true;
+      return operation(...args);
+    },
+    allowsTiming(marker) {
+      // The controller queues its marker before calling recover. A refused
+      // recovery must not forward that marker as an actionable confirmation.
+      return marker.event !== 'locked_degradation_confirmed' || admittedRecovery;
+    }
+  };
+}
+
 // Separate process keeps rollback's synchronous Nginx calls off the observer and runner clocks.
 async function monitorWorker(id, horizon) {
   if (!process.connected || !ns(horizon)) throw new Error('Monitor worker requires IPC and an admission horizon');
-  const { monitorDeployment } = await import('../controller/monitor.mjs');
-  const { withRoutingLock } = await import('../controller/deployment-state.mjs');
-  const { observeProxy } = await import('../controller/observe-proxy.mjs');
-  let stop = false;
   let locked = false;
-  process.on('message', request => { if (request?.stop === true) stop = true; });
-  process.on('disconnect', () => { stop = true; });
-  const closed = new Error('Monitor admission closed');
-  const checkAdmission = () => { if (stop || process.hrtime.bigint() >= BigInt(horizon)) throw closed; };
   const send = (type, value) => {
     if (process.connected) process.send({ type, value }, error => {
       if (error) console.error('Monitor evidence IPC failed: ' + message(error));
     });
   };
+  const gate = monitorAdmission(BigInt(horizon), () => process.hrtime.bigint(), value => send('admission', value));
+  process.on('message', request => { if (request?.stop === true) gate.close('parent_stop_received'); });
+  process.on('disconnect', () => gate.close('parent_disconnected'));
+  const { monitorDeployment } = await import('../controller/monitor.mjs');
+  const { withRoutingLock } = await import('../controller/deployment-state.mjs');
+  const { observeProxy } = await import('../controller/observe-proxy.mjs');
+  const { rollbackDeployment } = await import('../controller/rollback.mjs');
   try {
     const status = await monitorDeployment(id, {
       observe() {
-        if (!locked) checkAdmission();
+        if (!locked) gate.check();
         return observeProxy(1000, { versionStatuses: [200, 500] });
       },
       lockRouting: action => withRoutingLock(async () => {
-        checkAdmission();
+        gate.check();
         locked = true;
         try { return await action(); } finally { locked = false; }
       }),
+      recover: (...args) => gate.recover(rollbackDeployment, ...args),
       report: value => send('report', value),
-      onDecisionTiming: value => send('timing', value)
+      onDecisionTiming: value => { if (gate.allowsTiming(value)) send('timing', value); }
     });
     send('status', { status });
   } catch (error) {
-    if (error !== closed) throw error;
+    if (error !== gate.denied) throw error;
     send('status', { status: 'ADMISSION_CLOSED' });
   } finally {
     // The approved monitor queues its timing hook on setImmediate.
