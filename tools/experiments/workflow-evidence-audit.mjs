@@ -4,6 +4,12 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { collectionEvidenceDirectory, openCollection, validateCollectionPlan } from './formal-collection.mjs';
 import { controllerResult, driverLifecycle, preflightDiagnostic, readWorkload } from './run-formal-healthy-release.mjs';
+import { identity, isDigest, parseRecord, readVerified } from './provenance-records.mjs';
+import { validateObservationScope, verifyDispatchGate, verifyEnvironmentEpoch } from './provenance-admission.mjs';
+import { verifyCommittedLedger } from './provenance-receipts.mjs';
+import { indexIdentity, verifyFixtureArtifacts, verifyPartialRunnerSeal, verifyRunnerSeal } from './provenance-seal.mjs';
+import { inspectApprovedTrialContract } from './provenance-contract.mjs';
+import { openApprovedCollection } from './verified-collection-bootstrap.mjs';
 import { classifyWorkflowClient } from './workflow-client-classifier.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -33,16 +39,16 @@ function entry(root, path) {
   return lstatSync(root);
 }
 
-function artifact(root, path, audit, parse = null, expected = null) {
+function artifact(root, path, audit, parse = null, expected = null, verifiedBytes) {
   let bytes;
   let sha256;
   let status;
   try {
-    const file = entry(root, path);
-    if (!file) status = 'missing';
-    else if (!file.isFile()) status = 'inconsistent';
+    const file = verifiedBytes ? null : entry(root, path);
+    if (verifiedBytes ? !verifiedBytes.has(path) : !file) status = 'missing';
+    else if (!verifiedBytes && !file.isFile()) status = 'inconsistent';
     else {
-      bytes = readFileSync(join(root, path));
+      bytes = verifiedBytes ? verifiedBytes.get(path) : readFileSync(join(root, path));
       sha256 = hash(bytes);
       status = expected === null ? 'unverifiable' : sha256 === expected ? 'verified' : 'corrupted';
     }
@@ -75,6 +81,7 @@ function inventory(manifest, events) {
   const rehearsal = manifest.purpose === 'rehearsal' ? { arms: manifest.arms } : null;
   if (rehearsal) add(rehearsal);
   for (const event of events) {
+    if (event.type === 'final_closure') continue;
     if (event.type === 'pair_decision') {
       const pair = attempts.get(event.attemptId);
       const previous = pair.attempts.at(-1);
@@ -101,7 +108,10 @@ function inventory(manifest, events) {
     if (event.type === 'start') {
       arm.status = 'started';
       arm.start = event;
-    } else if (event.type === 'interrupted') arm.status = 'interrupted';
+    } else if (event.type === 'interrupted') {
+      arm.status = 'interrupted';
+      arm.interruption = event;
+    }
     else if (event.type === 'preflight_blocked') arm.status = 'preflight_blocked';
     else if (event.type === 'outcome' || (event.type === 'reconcile' && event.outcome)) {
       arm.status = 'completed';
@@ -116,16 +126,16 @@ function inventory(manifest, events) {
   return { pairs, rehearsalArms: rehearsal?.arms ?? [] };
 }
 
-function validOperatorLifecycle(events, index, primary, summary) {
+function validOperatorLifecycle(events, index, primary, summary, approvedModern = false) {
   const types = ['operator_delay_scheduled', 'operator_delay_expired', 'operator_delay_wait_failed',
     'operator_restore_not_invoked', 'operator_restore_invoked', 'operator_restore_returned'];
   const lifecycle = events.filter(event => types.includes(event.event));
   // Both evidence contracts permit only one operator-delay schedule per trial.
   if (lifecycle.filter(event => event.event === 'operator_delay_scheduled').length > 1) return false;
-  const modern = lifecycle.some(event => event.event === 'operator_delay_expired' ||
+  const modern = approvedModern || lifecycle.some(event => event.event === 'operator_delay_expired' ||
     event.event === 'operator_delay_wait_failed' || event.schedule_id != null || event.expiry_id != null ||
     (event.event === 'operator_delay_scheduled' && event.deployment_id != null));
-  if (!modern) return true;
+  if (!modern || lifecycle.length === 0) return true;
 
   // The runner admits at most one conventional alert and schedules one action
   // per trial. A second schedule or a detached action is therefore ambiguous.
@@ -367,10 +377,11 @@ function supportingSources(trial, workflow, index, issue) {
     reports, worker, monitor };
 }
 
-function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
+function auditTrial(root, prefix, trial, { frozen, gitRevision }, verifiedBytes) {
   const artifacts = [];
   const issues = [];
-  const parse = (file, parser = JSON.parse) => artifact(root, join(prefix, file), artifacts, parser);
+  const readArtifact = (path, audit, parser, expected) => artifact(root, path, audit, parser, expected, verifiedBytes);
+  const parse = (file, parser = JSON.parse) => readArtifact(join(prefix, file), artifacts, parser);
   const summary = parse('summary.json');
   const classifier = parse('classifier.json');
   const records = parse('events.jsonl', jsonl);
@@ -415,8 +426,8 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
       if (deployment.outcome?.status && deployment.outcome.status !== summary.workflow?.deployment) {
         issue('inconsistent', 'deployment_summary_conflict');
       }
-      const stdout = artifact(root, join(prefix, 'deployment.stdout.log'), artifacts, text => text);
-      artifact(root, join(prefix, 'deployment.stderr.log'), artifacts);
+      const stdout = readArtifact(join(prefix, 'deployment.stdout.log'), artifacts, text => text);
+      readArtifact(join(prefix, 'deployment.stderr.log'), artifacts);
       if (stdout !== undefined) {
         const execution = deployment.execution ?? deployment;
         const decoded = controllerResult({ stdout, exitCode: trial.scenario === 'S1' ? execution.exitCode : execution.exit_code,
@@ -453,7 +464,9 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
   let clockVerified = false;
   let earlyCleanup = false;
   let driverNotProduced = false;
-  const trialFiles = entry(root, prefix)?.isDirectory() ? readdirSync(join(root, prefix)).sort() : [];
+  const trialFiles = verifiedBytes ? [...verifiedBytes.keys()].filter(path =>
+    path.startsWith(prefix + '/') && !path.slice(prefix.length + 1).includes('/'))
+    .map(path => path.slice(prefix.length + 1)).sort() : entry(root, prefix)?.isDirectory() ? readdirSync(join(root, prefix)).sort() : [];
   const sources = records && summary?.workflow && supportingSources(trial, summary.workflow, eventIndex, issue);
   if (classifier) {
     const paths = [['run', join(trial.driverRunId, 'run.json')], ['requests', join(trial.driverRunId, 'requests.csv')]];
@@ -468,12 +481,12 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
         continue;
       }
       const expected = typeof ref.sha256 === 'string' && digest.test(ref.sha256) ? ref.sha256 : null;
-      if (!artifact(root, join(prefix, path), driverArtifacts, null, expected) || !expected) canRead = false;
+      if (!readArtifact(join(prefix, path), driverArtifacts, null, expected) || !expected) canRead = false;
     }
     if (summary?.execution?.error?.stage === 'PREFLIGHT') {
       const executionLogs = trialFiles.filter(file => /^(driver|deployment|monitor)\.(stdout|stderr)\.log$/.test(file));
       for (const file of executionLogs.filter(file => file.startsWith('deployment.'))) {
-        artifact(root, join(prefix, file), artifacts);
+        readArtifact(join(prefix, file), artifacts);
       }
       const contradictory = executionLogs.length > 0 || driverArtifacts.some(file => file.status !== 'missing');
       if (contradictory) issue('inconsistent', 'pre_driver_artifact_conflict');
@@ -485,7 +498,8 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
     }
     artifacts.push(...driverArtifacts);
     if (canRead) {
-      workload = readWorkload(join(root, prefix), trial.driverRunId);
+      workload = readWorkload(join(root, prefix), trial.driverRunId,
+        verifiedBytes && (path => verifiedBytes.get(join(prefix, path))));
       if (Object.entries(workload).some(([key, file]) => file.sha256 !== classifier.files[key].sha256)) {
         issue('corrupted', 'driver_evidence_changed_during_audit');
         workload = undefined;
@@ -549,17 +563,21 @@ function auditTrial(root, prefix, trial, { frozen, gitRevision }) {
     }
   }
   for (const file of trialFiles.filter(file => /\.(stdout|stderr)\.log$/.test(file) && !file.startsWith('deployment.'))) {
-    artifact(root, join(prefix, file), artifacts);
+    readArtifact(join(prefix, file), artifacts);
   }
   return { artifacts, issues, summary, result, clockVerified, earlyCleanup, driverNotProduced, sources,
     eventIndex, requests: workload?.requests.value };
 }
 
-export function auditWorkflowCollection(directory) {
+export function auditWorkflowCollection(directory, { verifiedLedger, verifiedTrials, approvedReplay = false } = {}) {
   const root = realpathSync(directory);
   const artifacts = [];
   const issues = [];
-  const parsed = artifact(root, 'manifest.json', artifacts, JSON.parse);
+  const ledgerBytes = verifiedLedger && new Map([
+    ['manifest.json', verifiedLedger.manifest],
+    ...verifiedLedger.records.map((bytes, index) => ['ledger/' + String(index + 1).padStart(6, '0') + '.json', bytes])
+  ]);
+  const parsed = artifact(root, 'manifest.json', artifacts, JSON.parse, null, ledgerBytes);
   let wrapper;
   let ledger;
   let inventoryResult = { pairs: [], rehearsalArms: [] };
@@ -575,14 +593,15 @@ export function auditWorkflowCollection(directory) {
   }
   if (wrapper) {
     try {
-      if (!entry(root, 'ledger')?.isDirectory()) {
+      if (!verifiedLedger && !entry(root, 'ledger')?.isDirectory()) {
         issues.push({ status: 'missing', code: 'ledger_directory_unavailable' });
         throw new Error('missing');
       }
-      const recorded = readdirSync(join(root, 'ledger')).sort().filter(file => !file.startsWith('.pending-')).map(file =>
-        artifact(root, join('ledger', file), artifacts, JSON.parse));
+      const ledgerPaths = verifiedLedger ? [...ledgerBytes.keys()].slice(1) : readdirSync(join(root, 'ledger'))
+        .sort().filter(file => !file.startsWith('.pending-')).map(file => join('ledger', file));
+      const recorded = ledgerPaths.map(file => artifact(root, file, artifacts, JSON.parse, null, ledgerBytes));
       if (recorded.some(event => !event)) throw new Error('ledger_artifact');
-      const replay = openCollection(root).inspect();
+      const replay = openCollection(root, { verifiedLedger }).inspect();
       if (replay.manifestHash !== hash(JSON.stringify({ mode: wrapper.mode, manifest: wrapper.manifest })) ||
           !equal(recorded, replay.events)) throw new Error('collection_changed_during_audit');
       ledger = replay;
@@ -598,7 +617,7 @@ export function auditWorkflowCollection(directory) {
       }
       for (const trial of trials.filter(trial => trial.start)) {
         try {
-          trialEvidence.set(trial.trialId, auditTrial(root, join(evidenceRoot, trial.trialId), trial, wrapper.manifest));
+          trialEvidence.set(trial.trialId, auditTrial(root, join(evidenceRoot, trial.trialId), trial, wrapper.manifest, verifiedTrials && (verifiedTrials.get(trial.trialId) ?? new Map())));
         } catch {
           trialEvidence.set(trial.trialId, { artifacts: [], issues: [{ status: 'inconsistent', code: 'unsafe_or_unreadable_trial_path' }] });
         }
@@ -608,7 +627,7 @@ export function auditWorkflowCollection(directory) {
     }
   }
   const frozen = ledger && wrapper.manifest.frozen;
-  if (frozen) {
+  if (frozen && !approvedReplay) {
     for (const [ref, expected] of [[frozen.composeConfigRef, frozen.composeConfigSha256], [frozen.preflightRef, null]]) {
       if (inside(root, resolve(root, ref)) && !ref.startsWith('fixture:')) {
         artifact(root, relative(root, resolve(root, ref)), artifacts, null, expected);
@@ -619,4 +638,164 @@ export function auditWorkflowCollection(directory) {
   }
   issues.push({ status: 'unverifiable', code: 'no_collection_bound_source_or_full_artifact_digest_index' });
   return { root, wrapper, ledger, artifacts, issues, ...inventoryResult, trialEvidence };
+}
+
+// This path verifies the fixture's commitments before using any trial byte
+// snapshot. It carries no production authority.
+export function auditCommittedFixture(directory, { store, expectedHead, expectedClosure }) {
+  const root = realpathSync(directory);
+  const manifest = readVerified(root, 'manifest.json');
+  const records = readdirSync(join(root, 'ledger')).sort().map((name, index) => {
+    if (name !== String(index + 1).padStart(6, '0') + '.json') throw new Error('Uncertain ledger publication');
+    return readVerified(root, 'ledger/' + name);
+  });
+  if (store.loadApproval().mode !== 'fixture') throw new Error('Committed fixture cannot grant production authority');
+  const replay = verifyCommittedLedger(store, { manifest, records, expectedHead, expectedClosure,
+    replay: verifiedLedger => openCollection(root, { verifiedLedger }).inspect() });
+  const verifiedTrials = new Map();
+  for (const event of replay.result.events.filter(record => record.type === 'outcome')) {
+    const start = replay.result.events[event.startedAt - 1];
+    if (!isDigest(start.observationId) || !isDigest(event.artifactIndexId)) throw new Error('Missing committed trial bindings');
+    const observation = parseRecord(readVerified(root, 'observation-' + start.observationId + '.json'));
+    validateObservationScope(observation, start.trial);
+    if (identity('observation', observation) !== start.observationId) {
+      throw new Error('Committed observation mismatch');
+    }
+    const index = parseRecord(readVerified(root, 'artifact-index-' + event.artifactIndexId + '.json'));
+    if (indexIdentity(index) !== event.artifactIndexId) throw new Error('Committed artifact index mismatch');
+    const prefix = join(collectionEvidenceDirectory('fixture'), start.trial.trialId);
+    verifiedTrials.set(event.trialId, verifyFixtureArtifacts(root, prefix, start.trial, index));
+  }
+  return auditWorkflowCollection(root, { verifiedLedger: { manifest, records }, verifiedTrials });
+}
+
+
+function verifyApprovedOperatorLifecycle(trialEvents, summary) {
+  const primary = trialEvents.find(event => event.event === 'fault_write_acknowledged' && event.cutoff_ns != null) ??
+    trialEvents.find(event => event.event === 'deployment_invoked');
+  const index = new Map(trialEvents.map(event => [event.id, event]));
+  const disposition = summary.workflow?.restore_outcome;
+  const corroborated = !['operator_restore_not_invoked', 'operator_restore_returned'].includes(disposition?.event) ||
+    equal(index.get(disposition.id), disposition);
+  if (!corroborated || !trialEvents.every(event => trialStamp.test(event.host_monotonic_ns ?? '')) ||
+      !validOperatorLifecycle(trialEvents, index, primary, summary, true)) {
+    throw new Error('Modern evidence contract failed: operator_delay_lifecycle_conflict');
+  }
+}
+
+function verifyApprovedPostArm(afterBytes, before, trial, context, gate) {
+  const after = parseRecord(afterBytes);
+  validateObservationScope(after, trial);
+  verifyEnvironmentEpoch(after, { fixture: context.mode === 'fixture' });
+  if (!['boot', 'session', 'epoch', 'clock', 'observerDigest'].every(key => before[key] === after[key]) ||
+      identity('approved-environment', after.facts) !== context.environmentSha256 ||
+      BigInt(after.earliest) < BigInt(gate.sample.at)) throw new Error('Post-arm epoch or environment differs');
+}
+
+export async function auditApprovedWorkflowCollection(directory, approval) {
+  const root = realpathSync(directory);
+  const collection = await openApprovedCollection({ ...approval,
+    candidate: approval.candidate ?? root, substitute: undefined,
+    relocatedCandidate: approval.candidate && approval.candidate !== root ? root : undefined });
+  const context = collection.verificationSnapshot(approval.expectedClosure);
+  const catalogueBytes = readVerified(approval.root, 'tools/experiments/formal-evidence-contract.json');
+  if (hash(catalogueBytes) !== context.contractSha256) throw new Error('Unknown expected evidence contract');
+  const { verifiedLedger, events } = context;
+  const { manifest } = parseRecord(verifiedLedger.manifest, { exact: false });
+  const verifiedTrials = new Map();
+  const provenance = new Map();
+  const trialEpochs = new Map();
+  const partialSeals = new Map();
+  const observationAttempts = new Set();
+  const challenges = new Set();
+  const terminalEvents = events.filter(event => event.type === 'outcome' || event.type === 'interrupted');
+  for (const terminal of terminalEvents) {
+    const start = events.find(event => event.type === 'start' && event.trial.trialId === terminal.trialId);
+    const trial = start?.trial;
+    if (!trial) throw new Error('Terminal trial has no committed start');
+    const dispatch = events.find(event => event.type === 'dispatch_intent' && event.startedAt === start.sequence);
+    if (!isDigest(start.observationId) || (terminal.type === 'outcome' && !dispatch)) {
+      throw new Error('Missing approved observation or dispatch binding');
+    }
+    const before = parseRecord(readVerified(root, 'observation-' + start.observationId + '.json'));
+    validateObservationScope(before, trial);
+    verifyEnvironmentEpoch(before, { fixture: context.mode === 'fixture' });
+    if (terminal.dispatchGate || terminal.type === 'outcome' || terminal.artifactIndexId) {
+      verifyDispatchGate(terminal.dispatchGate, before, start.observationId,
+        hash(verifiedLedger.records[start.sequence - 1]), dispatch);
+    }
+    if (identity('observation', before) !== start.observationId || before.observerDigest !== context.observerDigest ||
+        identity('approved-environment', before.facts) !== context.environmentSha256 ||
+        observationAttempts.has(before.attemptId) || challenges.has(before.challenge)) {
+      throw new Error('Approved observation identity differs');
+    }
+    observationAttempts.add(before.attemptId);
+    challenges.add(before.challenge);
+    if (terminal.type === 'interrupted' && !terminal.artifactIndexId) {
+      provenance.set(trial.trialId, 'unsealed_interruption');
+      continue;
+    }
+    if (!isDigest(terminal.artifactIndexId)) throw new Error('Missing terminal seal identity');
+    const seal = parseRecord(readVerified(root, 'artifact-index-' + terminal.artifactIndexId + '.json'));
+    if (indexIdentity(seal) !== terminal.artifactIndexId || seal.trialId !== trial.trialId ||
+        seal.disposition !== terminal.sealDisposition || Object.hasOwn(seal.producers, 'fixture')) {
+      throw new Error('Committed runner seal differs');
+    }
+    const prefix = join(collectionEvidenceDirectory(context.mode), trial.trialId);
+    if (seal.disposition === 'partial') {
+      const partial = verifyPartialRunnerSeal(seal, { collection: root }, prefix, trial.trialId);
+      const afterBytes = partial.get(prefix + '/post-arm-observation.json');
+      if (afterBytes) verifyApprovedPostArm(afterBytes, before, trial, context, terminal.dispatchGate);
+      const eventBytes = partial.get(prefix + '/events.jsonl');
+      const summaryBytes = partial.get(prefix + '/summary.json');
+      // A closed writer's retained records can contradict the modern contract
+      // even when another producer prevents complete scientific replay.
+      if (eventBytes && summaryBytes && Object.entries(seal.producers).some(([id, state]) =>
+        /^event_writer-[0-9]+$/.test(id) && state === 'closed')) {
+        const summary = JSON.parse(decoder.decode(summaryBytes));
+        const trialEvents = jsonl(decoder.decode(eventBytes));
+        verifyApprovedOperatorLifecycle(trialEvents, summary);
+      }
+      partialSeals.set(trial.trialId, { artifacts: seal.artifacts, missing: seal.missing,
+        producers: seal.producers, verifiedBytes: partial.size });
+      provenance.set(trial.trialId, 'verified_partial');
+      continue;
+    }
+    if (terminal.type !== 'outcome') throw new Error('Interrupted attempt claims a complete seal');
+    const qualified = verifyRunnerSeal(seal, { collection: root }, prefix);
+    const bytes = new Map([...qualified].map(([key, value]) => [key.slice('collection:'.length), value]));
+    const afterBytes = bytes.get(prefix + '/post-arm-observation.json');
+    if (!afterBytes) throw new Error('Missing bound post-arm observation');
+    verifyApprovedPostArm(afterBytes, before, trial, context, terminal.dispatchGate);
+    const summary = JSON.parse(decoder.decode(bytes.get(prefix + '/summary.json')));
+    const trialEvents = jsonl(decoder.decode(bytes.get(prefix + '/events.jsonl')));
+    verifyApprovedOperatorLifecycle(trialEvents, summary);
+    const stage = inspectApprovedTrialContract({ catalogueBytes, expectedDigest: context.contractSha256,
+      events: trialEvents, summary, trial, index: seal,
+      artifactNames: [...bytes.keys()].map(path => path.slice(prefix.length + 1)) });
+    if (stage.issues.length) throw new Error('Modern evidence contract failed: ' + stage.issues.join(', '));
+    trialEpochs.set(trial.trialId, before.epoch);
+    provenance.set(trial.trialId, stage.preDriver ? 'verified_pre_driver' : 'verified_complete');
+    verifiedTrials.set(trial.trialId, bytes);
+  }
+  const audit = auditWorkflowCollection(root, { verifiedLedger, verifiedTrials, approvedReplay: true });
+  for (const [trialId, evidence] of audit.trialEvidence) {
+    const disposition = provenance.get(trialId);
+    if (disposition === 'verified_partial' || disposition === 'unsealed_interruption') {
+      audit.trialEvidence.set(trialId, { artifacts: [], issues: [], provenance: disposition,
+        partial: partialSeals.get(trialId) ?? null });
+    } else {
+      evidence.provenance = disposition ?? 'unverified';
+      evidence.epoch = trialEpochs.get(trialId) ?? null;
+      if (disposition === 'verified_pre_driver') {
+        evidence.driverNotProduced = true;
+        for (const artifact of evidence.artifacts) if (/\/(run\.json|requests\.csv)$/.test(artifact.path) &&
+          artifact.status === 'missing') artifact.status = 'not_produced';
+      }
+    }
+  }
+  audit.issues = audit.issues.filter(issue => issue.code !== 'no_collection_bound_source_or_full_artifact_digest_index');
+  return { ...audit, verifiedContext: { mode: context.mode, exerciseMode: context.exerciseMode,
+    commitmentHead: context.commitmentHead, final: context.final, coverage: context.coverage,
+    contractSha256: context.contractSha256, sourceRevision: context.sourceRevision } };
 }

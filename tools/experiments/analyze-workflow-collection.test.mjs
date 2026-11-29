@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { generateCollectionManifest, generateRehearsalManifest, initializeCollection, openCollection } from './formal-collection.mjs';
-import { preflightDiagnostic, readWorkload } from './run-formal-healthy-release.mjs';
+import { driverLifecycle, preflightDiagnostic, readWorkload, runFormalHealthyRelease } from './run-formal-healthy-release.mjs';
 import { runFormalPostRolloutDegradation } from './run-formal-post-rollout-degradation.mjs';
 import { classifyWorkflowClient } from './workflow-client-classifier.mjs';
+import { deriveEnvironmentEpoch, dispatchGate } from './provenance-admission.mjs';
+import { canonical, identity, publishOnce } from './provenance-records.mjs';
+import { ledgerPrefix, openCommitments, retainTransition } from './provenance-receipts.mjs';
+import { executablePaths } from './verified-collection-bootstrap.mjs';
+import { accountRunnerEvidence, indexIdentity, sealRunnerEvidence } from './provenance-seal.mjs';
 import { analyzeWorkflowCollection, writeWorkflowReports } from './analyze-workflow-collection.mjs';
 
 const S = 1_000_000_000n;
@@ -66,16 +71,37 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
     elapsed_ns: String(120n * S) };
   at('trial_started', -1, { arm, scenario, runId, trialId, frozen: trialEnvironment });
   at('preflight_passed', -1);
-  at('driver_start_notification_received', 0.01, { payload: { event: 'driver_start', run_id: runId, clock_alignment: clock } });
+  if (config.modern && !config.stripDriver) at('driver_spawned', -0.1, {
+    args: ['tools/driver/driver.js', '--url', trialEnvironment.proxyUrl, '--rate', '5', '--duration', '120',
+      '--warmup', '5', '--timeout', '3000', '--max-concurrency', '50', '--max-lateness', '200',
+      '--out', directory, '--run-id', runId, '--notify-start']
+  });
+  if (!config.stripDriver) at('driver_start_notification_received', 0.01, { payload: { event: 'driver_start', run_id: runId, clock_alignment: clock } });
+  if (config.modern && !config.stripDriver) at('prospective_coverage_check', 5.1, { passed: true });
+  let faultRequest;
+  let faultInvoke;
+  let faultReturn;
+  let faultAck;
+  if (config.modern && scenario === 'S2') {
+    faultRequest = at('fault_write_requested', 5.11, { role: 'candidate_fault_setup' });
+    faultInvoke = at('fault_command_invoked', 5.12, { action_id: faultRequest.id });
+    faultReturn = at('fault_command_returned', 5.13, { action_id: faultInvoke.id,
+      execution: { exit_code: 0, signal: null } });
+    faultAck = at('fault_write_acknowledged', 5.14, { source_event_id: faultReturn.id });
+    writeFileSync(join(directory, 'fault-write.stdout.log'), '');
+    writeFileSync(join(directory, 'fault-write.stderr.log'), '');
+  }
   const probes = scenario === 'S2' ? ['/api/work', '/health', '/ready'].map((path, i) =>
     at('direct_candidate_precondition_probe', 5.3 + 0.1 * i, { path, source_clock_correlated: true,
       observation: { http_status: i === 0 ? 500 : 200, version: '2.0.0' } })) : [];
   const confirmation = probes.length ? at('fault_independently_confirmed', 5.5, {
     source_sample_ids: probes.map(probe => probe.id)
   }) : undefined;
+  if (config.modern && scenario === 'S2') at('public_stable_precondition_probe', 5.6,
+    { observation: { http_status: 200, version: '1.0.0' } });
   const deployment = at('deployment_invoked', 6, { ...(scenario !== 'S3' && { cutoff_ns: String(base + 66n * S) }),
     ...(confirmation && { fault_confirmation_id: confirmation.id }) });
-  const prevention = scenario === 'S2' && arm === 'H' && !config.unexpected;
+  const prevention = scenario === 'S2' && arm === 'H' && !config.unexpected && (!config.modern || !config.failure);
   const deploymentStatus = config.failure ? arm === 'H' ? 'PROMOTION_FAILED' : 'FAILED'
     : prevention ? 'PROMOTION_BLOCKED' : arm === 'H' ? 'PROMOTED' : 'SWITCHED';
   const command = { status: deploymentStatus, ...(arm === 'H' ? { event: 'candidate_promotion' }
@@ -146,7 +172,20 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
   }
   const rejected = prevention ? at('promotion_rejected', 6.1) : undefined;
   const stableContinuity = prevention ? at('stable_continuity_verified', 66) : undefined;
-  at('driver_clock_reconciliation', 120.1, { passed: true });
+  let exitEvent;
+  let closure;
+  let observerEnd;
+  if (config.modern) {
+    if (!config.stripDriver) {
+      exitEvent = at('driver_finished', 120, { exitCode: 0 });
+      closure = at('trigger_admission_closed', 120, { reason: 'driver_exit', source_event_id: exitEvent.id });
+    }
+    observerEnd = at('observer_finished', 120, { sample_count: samples.length });
+    at('operations_settlement', 120, { settled: true });
+    writeFileSync(join(directory, 'driver.stdout.log'), '');
+    writeFileSync(join(directory, 'driver.stderr.log'), '');
+  }
+  if (!config.stripDriver) at('driver_clock_reconciliation', 120.1, { passed: true });
   if (config.unsettled) at('operations_settlement', 150, { settled: false, deadline_ns: String(base + 150n * S) });
   if (config.cleanupAt !== undefined) at('cleanup_restore_invoked', config.cleanupAt, { role: 'cleanup_restore' });
   const reset = config.unsettled ? null : at('reset_verified', 121, { evidence: { synthetic: true } });
@@ -187,6 +226,10 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
     validity: config.invalid ? { status: 'invalid', issues: ['setup_or_clock_invalid'] }
       : config.review ? { status: 'needs_review', issues: ['observer_coverage_incomplete'] } : { status: 'valid', issues: [] },
     ...(config.unsettled && { execution: { operations_settled: false } }),
+    ...(config.modern && { driver: exitEvent, trigger_admission_closure: closure,
+      trigger_admission_limit_ns: String(base + 120n * S),
+      ...(config.stripDriver ? {} : { driver_lifecycle: driverLifecycle(result, exitEvent) }),
+      observer: { end: observerEnd } }),
     workflow: { deployment: config.omitDeploymentOwner ? 'UNKNOWN' : deploymentStatus,
       alert, locked_confirmation: locked, restore, restore_outcome: restoreReturned ?? refusal ?? undefined,
       monitor_status: monitorStatus,
@@ -201,7 +244,8 @@ function syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: trialEnv
     ...(scenario === 'S3' && { stage: origin ? 'FAULT_ACKNOWLEDGED' : 'STAGE_NOT_REACHED',
       fault_stage_reason: origin ? null : 'deployment_failure', fault_write_started: writeStart,
       deployment_invocation: deployment, preparation: { acknowledgment: origin ?? null } }),
-    ...(confirmation && { preparation: { confirmation } }),
+    ...(confirmation && { preparation: { confirmation,
+      ...(faultAck && { request: faultRequest, invocation: faultInvoke, write: faultReturn, acknowledgment: faultAck }) } }),
     metrics: { client_coverage: { primary_covered: true } }, cleanup: { status: config.unsettled ? 'blocked' : 'completed' },
     reset: reset ? { status: 'verified', event: reset } : { status: 'unverified' }, nextArmAllowed: !config.unsettled
   };
@@ -860,4 +904,569 @@ test('WP5 keeps a certified late recovery and insufficient primary evidence sepa
   assert.deepEqual(persisted.supporting.clientRecovery, item.supporting.clientRecovery);
   assert.deepEqual(persisted.supporting.lateRecovery, item.supporting.lateRecovery);
   assert.deepEqual(persisted.metrics.recovery_time, item.metrics.recovery_time);
+});
+
+test('a formal input alone grants neither execution authority nor accepted pairs', async t => {
+  const { parent, manifest } = fixture(t);
+  const root = join(parent, 'unverified-formal');
+  initializeCollection(root, manifest, { mode: 'formal' });
+  writeFileSync(join(root, 'compose.txt'), 'sanitized fixture compose');
+  write(join(root, 'preflight.json'), { synthetic: true });
+  const verifier = () => assert.fail('unverified formal input reached environment verification');
+  await assert.rejects(openCollection(root, { verifyEnvironment: verifier }).runNext(), /verified provenance admission/);
+  const report = analyzeWorkflowCollection(root);
+  assert.equal(report.provenance.mode, 'formal_collection_input');
+  assert.equal(report.provenance.provenanceStatus, 'provenance_unverifiable');
+  assert.ok(report.pairs.every(pair => pair.acceptedAttemptId === null));
+  assert.ok(report.scenarios.every(scenario => scenario.acceptedPairs === 0));
+});
+
+
+test('committed synthetic pair uses the WP4 ledger and verified-byte WP5 replay', async t => {
+  const { root, parent } = fixture(t);
+  const storeRoot = join(parent, 'commitments');
+  mkdirSync(join(storeRoot, 'fixture', 'commitments'), { recursive: true });
+  const fixtureFacts = { profile: 'offline' };
+  const approval = { collection: 'fixture', mode: 'fixture',
+    environmentSha256: identity('approved-environment', fixtureFacts), manifestSha256: sha(readFileSync(join(root, 'manifest.json'))) };
+  const approvalId = identity('approval', approval);
+  publishOnce(storeRoot, 'fixture/approval.json', canonical(approval));
+  const store = openCommitments({ root: storeRoot, repository: process.cwd(), candidate: root,
+    collection: approval.collection, approvalId });
+  const genesis = store.retain({ approval: approvalId, collection: approval.collection, sequence: 1, kind: 'genesis',
+    predecessor: null, associated: null, prefix: ledgerPrefix([], 0), count: 0, producer: 'fixture',
+    retainedAt: '2026-11-28T00:00:00.000Z' }, [], null);
+  let expectedHead = genesis.id;
+  let invocations = 0;
+  const collection = openCollection(root, {
+    verifyEnvironment: () => ({ gitRevision, frozen }),
+    fixtureRunners: Object.fromEntries(['S1', 'S2', 'S3'].map(scenario => [scenario, input => {
+      invocations++;
+      return syntheticTrial(scenario, input, { failure: scenario === 'S1' && input.arm === 'H' });
+    }])),
+    fixtureProvenance: {
+      store, expectedHead: () => expectedHead, acceptHead: id => { expectedHead = id; },
+      observe: (trial, challenge) => ({ ...challenge, facts: fixtureFacts,
+        trialId: trial.trialId, driverRunId: trial.driverRunId,
+        session: 'fixture', boot: 'fixture', clock: 'fixture', epoch: deriveEnvironmentEpoch({ boot: 'fixture', facts: fixtureFacts }, { fixture: true }), earliest: '1', completed: '2' }),
+      finalSample: observation => ({ ...observation, at: '3', launchSafe: true })
+    }
+  });
+  assert.equal((await collection.runNext()).type, 'outcome');
+  assert.equal((await collection.runNext()).type, 'outcome');
+  assert.equal(invocations, 2);
+  assert.deepEqual(collection.inspect().events.map(event => event.type),
+    ['start', 'dispatch_intent', 'outcome', 'start', 'dispatch_intent', 'outcome']);
+  const report = analyzeWorkflowCollection(root, { committedFixture: { store, expectedHead } });
+  assert.equal(report.provenance.mode, 'synthetic_fixture');
+  assert.ok(report.pairs[0].acceptedAttemptId);
+  const adverse = report.pairs[0].attempts[0].arms.find(arm => arm.arm === 'H');
+  assert.equal(adverse.recordedOutcome, 'PROMOTION_FAILED');
+  assert.equal(adverse.validity.status, 'valid');
+  assert.equal(report.scenarios[0].acceptedPairs, 1);
+  assert.throws(() => collection.closeVerifiedFixture(), /completed collection coverage/);
+  for (let index = 2; index < 48; index++) assert.equal((await collection.runNext()).type, 'outcome');
+  assert.equal(collection.closeVerifiedFixture().completedAssignments, 48);
+  const final = analyzeWorkflowCollection(root, { committedFixture: { store, expectedHead, expectedClosure: expectedHead } });
+  assert.equal(final.audit.collectionState, 'collection_closed');
+  assert.equal(final.provenance.mode, 'synthetic_fixture');
+  assert.equal(invocations, 48);
+  await assert.rejects(collection.runNext(), /collection_closed/);
+  assert.throws(() => analyzeWorkflowCollection(root, { committedFixture: { store, expectedHead: genesis.id } }), /head differs/);
+  const start = collection.inspect().events[0];
+  writeFileSync(join(start.evidencePath, 'events.jsonl'), 'changed');
+  assert.throws(() => analyzeWorkflowCollection(root, { committedFixture: { store, expectedHead } }), /bytes differ/);
+});
+
+test('approved modern replay accepts the current adverse synthetic pair and rejects stripped or mutated evidence', async t => {
+  for (const [exerciseMode, partial, strip, distinctEpoch, preDriver] of [
+    ['formal', false, false], ['qualification', false, false], ['qualification', true, false], ['formal', false, true], ['formal', false, false, true], ['qualification', false, false, false, true]
+  ]) {
+    const { root: legacyRoot, parent, manifest: originalManifest } = fixture(t);
+    const root = exerciseMode === 'formal' ? legacyRoot : join(parent, 'qualification');
+    const environment = exerciseMode === 'formal' ? frozen :
+      { ...frozen, project: 'health-aware-workflow-comparison' };
+    const manifest = exerciseMode === 'formal' ? originalManifest : generateRehearsalManifest({
+      sessionId: 'r02c', gitRevision, frozen: environment, arms: [{ scenario: 'S1', arm: 'H' }]
+    });
+    if (exerciseMode === 'qualification') initializeCollection(root, manifest, { mode: 'fixture' });
+    const repo = join(parent, 'source');
+    const source = {};
+    for (const path of executablePaths) {
+      const bytes = readFileSync(path);
+      mkdirSync(dirname(join(repo, path)), { recursive: true });
+      writeFileSync(join(repo, path), bytes);
+      source[path] = sha(bytes);
+    }
+    const storeRoot = join(parent, 'commitments');
+    mkdirSync(join(storeRoot, 'modern', 'commitments'), { recursive: true });
+    const facts = { profile: 'modern_offline' };
+    const observerDigest = source['tools/experiments/rehearsal-environment.mjs'];
+    const contractSha256 = source['tools/experiments/formal-evidence-contract.json'];
+    const approval = { collection: 'modern', mode: 'fixture', exerciseMode, reviewers: ['fixture'],
+      environmentSha256: identity('approved-environment', facts), manifestSha256: sha(readFileSync(join(root, 'manifest.json'))),
+      contractSha256, configuration: Object.fromEntries(['composeConfigSha256', 'project', 'proxyUrl', 'stableConfigSha256']
+        .map(key => [key, environment[key]])) };
+    const approvalId = identity('approval', approval);
+    publishOnce(storeRoot, 'modern/approval.json', canonical(approval));
+    const store = openCommitments({ root: storeRoot, repository: repo, candidate: root,
+      collection: approval.collection, approvalId });
+    let head = store.retain({ approval: approvalId, collection: approval.collection, sequence: 1, kind: 'genesis',
+      predecessor: null, associated: null, prefix: ledgerPrefix([], 0), count: 0, producer: 'fixture',
+      retainedAt: '2026-11-28T00:00:00.000Z' }, [], null).id;
+    let stripDriver = false;
+    const collection = openCollection(root, {
+      verifyEnvironment: () => ({ gitRevision, frozen: environment }),
+      fixtureRunners: Object.fromEntries(['S1', 'S2', 'S3'].map(scenario => [scenario, async input => {
+        if (preDriver) return runFormalHealthyRelease(input, {
+          now: () => 0n,
+          waitUntil: (_deadline, signal) => new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })),
+          preflight() { throw new Error('Fixture preflight rejected before Driver'); }
+        });
+        const account = accountRunnerEvidence({
+          preflight: () => ({ ok: true }),
+          startDriver: (_args, receive) => {
+            receive({});
+            return { finished: Promise.resolve({ exitCode: 0 }) };
+          },
+          deploy: () => ({ exitCode: 1 }),
+          writeFault: () => ({ exitCode: 0 }),
+          reset: () => ({ cleared: true })
+        }, scenario, input.trialId);
+        account.ops.preflight();
+        await account.ops.startDriver([], () => {}).finished;
+        if (scenario === 'S2') account.ops.writeFault();
+        account.ops.deploy();
+        account.observe(() => {});
+        account.ops.reset();
+        const outcome = syntheticTrial(scenario, input, { modern: true, failure: true, stripDriver });
+        account.finish(outcome, true);
+        return outcome;
+      }])),
+      fixtureProvenance: {
+        store, expectedHead: () => head, acceptHead: id => { head = id; },
+        observe: (trial, challenge) => ({ ...challenge, facts, observerDigest,
+          trialId: trial.trialId, driverRunId: trial.driverRunId,
+          session: 'fixture', boot: distinctEpoch ? trial.arm : 'fixture', clock: 'fixture',
+          epoch: deriveEnvironmentEpoch({ boot: distinctEpoch ? trial.arm : 'fixture', facts }, { fixture: true }), earliest: '1', completed: '2' }),
+        finalSample: observation => ({ ...observation, at: '3', launchSafe: true }),
+        postObserve: observation => ({ ...observation, earliest: '4', completed: '5', ...(partial && { epoch: 'drift' }) })
+      }
+    });
+    const entry = join(repo, 'approved-analysis.mjs');
+    writeFileSync(entry, `
+      import { analyzeApprovedWorkflowCollection, writeWorkflowReports } from './tools/experiments/analyze-workflow-collection.mjs';
+      import fs, { readFileSync } from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const input = JSON.parse(readFileSync(process.argv[2]));
+      const read = fs.readFileSync;
+      fs.readFileSync = (target, ...args) => {
+        if (typeof target === 'string' && target.startsWith(input.readRoot + '/') &&
+            /(?:events.jsonl|summary.json|classifier.json|requests.csv|run.json)$/.test(target)) {
+          throw new Error('Scientific interpretation reopened a mutable artifact path');
+        }
+        return read(target, ...args);
+      };
+      syncBuiltinESMExports();
+      try {
+        const report = await analyzeApprovedWorkflowCollection(input.readRoot, input);
+        if (input.out) {
+          writeWorkflowReports(report, input.out, { analysisGitRevision: 'a'.repeat(40),
+            analysisTimestamp: '2026-11-28T00:00:00.000Z' });
+        }
+        console.log(JSON.stringify({ provenance: report.provenance, first: report.pairs[0], trials: report.audit.trials, scenarios: report.scenarios }));
+      } catch (error) { console.error(error.message); process.exitCode = 1; }
+    `);
+    const approvalPath = join(parent, 'expected.json');
+    const argumentsPath = join(parent, 'arguments.json');
+    let outputSequence = 0;
+    function audit(overrides = {}, expectedClosure, readRoot = root) {
+      const bytes = canonical({ ...approval, schema: 'execution-approval/v1', candidate: root, commitmentRoot: storeRoot,
+        expectedHead: head, approvalId, assignments: (manifest.arms ?? manifest.pairs.flatMap(pair => pair.original.arms)).map(arm => arm.trialId),
+        execution: { source, revision: gitRevision, git: '/usr/bin/git', gitSha256: sha(readFileSync('/usr/bin/git')),
+          runtime: { node: process.version, execPath: process.execPath, sha256: sha(readFileSync(process.execPath)) },
+          launch: { cwd: repo } }, ...overrides });
+      writeFileSync(approvalPath, bytes);
+      write(argumentsPath, { approvalPath, approvalSha256: sha(bytes),
+        bootstrapSha256: source['tools/experiments/verified-collection-bootstrap.mjs'],
+        root: repo, candidate: root, readRoot, expectedClosure, out: join(parent, 'approved-output-' + ++outputSequence) });
+      const run = spawnSync(process.execPath, [entry, argumentsPath], { cwd: repo, encoding: 'utf8',
+        env: { PATH: '/usr/bin:/bin' } });
+      assert.ifError(run.error);
+      return run;
+    }
+    for (let count = 0; count < (exerciseMode === 'formal' ? 2 : 1); count++) assert.equal((await collection.runNext()).sealDisposition, partial ? 'partial' : 'complete');
+    for (const terminal of collection.inspect().events.filter(event => event.type === 'outcome')) {
+      assert.equal(terminal.dispatchGate.trialId, terminal.trialId);
+      assert.equal(terminal.dispatchGate.sample.at, '3');
+      assert.equal(terminal.dispatchGate.sample.launchSafe, true);
+      assert.match(terminal.dispatchGate.startSha256, /^[a-f0-9]{64}$/);
+    }
+    const positive = audit();
+    assert.equal(positive.status, 0, positive.stderr);
+    const interimDirectory = join(parent, 'approved-output-' + outputSequence);
+    const interimMarkdown = readFileSync(join(interimDirectory, 'summary.md'), 'utf8');
+    assert.match(interimMarkdown, /Synthetic fixture/);
+    assert.match(interimMarkdown, /Verified commitment head/);
+    assert.match(interimMarkdown, /Expected closure — not verified/);
+    assert.match(interimMarkdown, /researcher-controlled commitments/);
+    const report = JSON.parse(positive.stdout);
+    assert.equal(report.provenance.certification, 'interim');
+    assert.equal(report.provenance.mode, 'synthetic_fixture');
+    if (partial) {
+      assert.equal(report.trials[0].provenance, 'verified_partial');
+      const path = collection.inspect().events[0].evidencePath;
+      writeFileSync(join(path, 'events.jsonl'), 'late raw producer output');
+      const late = audit();
+      assert.equal(late.status, 0, late.stderr);
+      assert.deepEqual(JSON.parse(late.stdout).trials[0].partialSeal, report.trials[0].partialSeal);
+      assert.ok(report.scenarios.every(scenario => scenario.acceptedPairs === 0));
+      continue;
+    }
+    if (preDriver) {
+      assert.equal(report.trials[0].provenance, 'verified_pre_driver');
+      assert.equal(report.trials[0].classifierReplay, 'not_run_pre_driver');
+      assert.ok(report.trials[0].artifacts.filter(artifact => /\/(run\.json|requests\.csv)$/.test(artifact.path))
+        .every(artifact => artifact.status === 'not_produced'));
+      assert.ok(report.scenarios.every(scenario => scenario.acceptedPairs === 0));
+      continue;
+    }
+    if (exerciseMode === 'qualification') {
+      assert.equal(report.first, undefined);
+      const described = read(join(interimDirectory, 'qualification-arms.json'));
+      assert.equal(described.formalStatisticalContribution, false);
+      assert.equal(described.mode, 'synthetic_fixture');
+      assert.equal(described.arms[0].scientificEligibility, 'excluded');
+      assert.ok(described.arms[0].metrics.failed_requests);
+      assert.match(interimMarkdown, /excluded from formal statistics/);
+      assert.equal(report.trials[0].provenance, 'verified_complete');
+      assert.ok(report.scenarios.every(scenario => scenario.acceptedPairs === 0));
+      collection.closeVerifiedFixture();
+      const final = audit({}, head);
+      assert.equal(final.status, 0, final.stderr);
+      assert.equal(JSON.parse(final.stdout).provenance.certification, 'verified_closed_not_certified');
+      assert.equal(JSON.parse(audit().stdout).provenance.certification, 'interim');
+      assert.match(audit({}, '0'.repeat(64)).stderr, /final closure/);
+      continue;
+    }
+    if (distinctEpoch) {
+      assert.ok(report.first.attempts[0].arms.every(arm => arm.provenance === 'verified_complete'));
+      assert.equal(report.first.acceptedAttemptId, null);
+      assert.equal(report.scenarios[0].acceptedPairs, 0);
+      continue;
+    }
+    assert.ok(report.first.acceptedAttemptId, JSON.stringify(report.first));
+    assert.equal(report.scenarios[0].acceptedPairs, 1);
+    assert.ok(report.first.attempts[0].arms.every(arm => arm.provenance === 'verified_complete'));
+    assert.ok(report.first.attempts[0].arms.some(arm => arm.recordedOutcome === 'PROMOTION_FAILED'));
+    assert.match(audit({}, head).stderr, /final closure/);
+    assert.match(audit({ contractSha256: '0'.repeat(64) }).stderr, /contract/);
+    const relocated = join(parent, 'relocated');
+    cpSync(root, relocated, { recursive: true });
+    assert.match(audit({}, undefined, relocated).stderr, /relocation/);
+    const explicit = audit({ relocation: { collection: relocated } }, undefined, relocated);
+    assert.equal(explicit.status, 0, explicit.stderr);
+    assert.equal(JSON.parse(explicit.stdout).first.acceptedAttemptId, report.first.acceptedAttemptId);
+    const path = collection.inspect().events[0].evidencePath;
+    const original = readFileSync(join(path, 'events.jsonl'));
+    writeFileSync(join(path, 'events.jsonl'), 'mutable replacement');
+    assert.match(audit().stderr, /bytes differ/);
+    writeFileSync(join(path, 'events.jsonl'), original);
+    if (strip) {
+      stripDriver = true;
+      assert.equal((await collection.runNext()).sealDisposition, 'complete');
+      assert.match(audit().stderr, /driver_invocation_identity|complete_driver_branch_required/);
+    } else {
+      for (let count = 2; count < 48; count++) assert.equal((await collection.runNext()).sealDisposition, 'complete');
+      collection.closeVerifiedFixture();
+      const final = audit({}, head);
+      assert.equal(final.status, 0, final.stderr);
+      const closed = JSON.parse(final.stdout);
+      const closedDirectory = join(parent, 'approved-output-' + outputSequence);
+      const serialized = read(join(closedDirectory, 'provenance.json'));
+      assert.match(readFileSync(join(closedDirectory, 'summary.md'), 'utf8'), /Closure coverage — complete/);
+      assert.equal(serialized.certification, 'verified_closed_not_certified');
+      assert.equal(closed.provenance.certification, 'verified_closed_not_certified');
+      assert.equal(closed.provenance.verification.coverage.completedAssignments, 48);
+      assert.deepEqual(closed.scenarios.map(scenario => scenario.acceptedPairs), [8, 8, 8]);
+    }
+  }
+});
+
+test('fully populated favorable formal-looking evidence cannot select or aggregate an unverified pair', t => {
+  const { parent, manifest } = fixture(t);
+  const root = join(parent, 'forged-synthetic-formal-input');
+  mkdirSync(join(root, 'ledger'), { recursive: true });
+  mkdirSync(join(root, 'trial-evidence'));
+  const wrapper = { mode: 'formal', manifest };
+  write(join(root, 'manifest.json'), wrapper);
+  writeFileSync(join(root, 'compose.txt'), 'sanitized fixture compose');
+  write(join(root, 'preflight.json'), { synthetic: true });
+  const manifestHash = sha(JSON.stringify(wrapper));
+  let sequence = 0;
+  for (const trial of manifest.pairs[0].original.arms) {
+    const evidenceRoot = join(root, 'trial-evidence');
+    const evidencePath = join(evidenceRoot, trial.trialId);
+    const fields = { manifestHash, mode: 'formal', recordedAt: '2026-11-28T00:00:00.000Z' };
+    const startedAt = ++sequence;
+    write(join(root, 'ledger', String(sequence).padStart(6, '0') + '.json'),
+      { ...fields, sequence, type: 'start', trial, evidencePath, pid: 1, host: 'synthetic' });
+    const outcome = syntheticTrial('S1', { arm: trial.arm, trialId: trial.trialId, evidenceRoot }, {});
+    sequence++;
+    write(join(root, 'ledger', String(sequence).padStart(6, '0') + '.json'),
+      { ...fields, sequence, type: 'outcome', trialId: trial.trialId, startedAt,
+        outcomeRef: join(evidencePath, 'summary.json'), outcome });
+  }
+  const report = analyzeWorkflowCollection(root);
+  assert.equal(report.audit.trials.filter(trial => trial.classifierReplay === 'matched').length, 2);
+  const pair = report.pairs[0];
+  assert.ok(pair.attempts[0].arms.every(arm => ['PROMOTED', 'SWITCHED'].includes(arm.recordedOutcome)));
+  assert.equal(pair.acceptedAttemptId, null);
+  assert.equal(report.scenarios[0].acceptedPairs, 0);
+  const out = join(parent, 'unverified-formal-report');
+  writeWorkflowReports(report, out, { analysisGitRevision: gitRevision, analysisTimestamp: '2026-11-28T00:00:00.000Z' });
+  assert.match(readFileSync(join(out, 'summary.md'), 'utf8'), /Full collection provenance remains unverified/);
+  assert.equal(read(join(out, 'provenance.json')).certification, undefined);
+  assert.equal(read(join(out, 'matched-pairs.json'))[0].acceptedPairs, 0);
+});
+
+// The runner test supplies only deterministic adapters. The coordinator seals
+// their actual output before an isolated, read-only approved WP5 process opens it.
+export async function replayRunnerBranch(t, { scenario, arms, owner, invoke, exerciseMode = 'qualification' }) {
+  const parent = mkdtempSync(join(tmpdir(), 'wp5-branch-fixture-'));
+  t.after(() => rmSync(parent, { force: true, recursive: true }));
+  const root = join(parent, 'collection');
+  const repo = join(parent, 'source');
+  const storeRoot = join(parent, 'store');
+  const environment = { ...frozen, project: 'health-aware-workflow-comparison',
+    stableConfigSha256: sha('stable configuration') };
+  const source = Object.fromEntries(executablePaths.map(path => {
+    const bytes = readFileSync(path);
+    mkdirSync(dirname(join(repo, path)), { recursive: true });
+    writeFileSync(join(repo, path), bytes);
+    return [path, sha(bytes)];
+  }));
+  const manifest = exerciseMode === 'formal' ? generateCollectionManifest({ seed: '01', gitRevision, frozen: environment }) : generateRehearsalManifest({ sessionId: 'branches', gitRevision, frozen: environment,
+    arms: arms.map(arm => ({ arm, scenario })) });
+  initializeCollection(root, manifest, { mode: 'fixture' });
+  const linked = join(root, 'controller-evidence', owner);
+  mkdirSync(linked, { recursive: true });
+  write(join(linked, 'deployment.json'), { deployment_id: owner });
+  writeFileSync(join(linked, 'previous-nginx.conf'), 'stable configuration');
+  writeFileSync(join(linked, 'candidate-nginx.conf'), 'candidate configuration');
+  const facts = { purpose: 'offline_branch' };
+  const observerDigest = source['tools/experiments/rehearsal-environment.mjs'];
+  const approval = { collection: 'branch', mode: 'fixture', exerciseMode, reviewers: ['fixture'],
+    environmentSha256: identity('approved-environment', facts), manifestSha256: sha(readFileSync(join(root, 'manifest.json'))),
+    contractSha256: source['tools/experiments/formal-evidence-contract.json'],
+    configuration: Object.fromEntries(['composeConfigSha256', 'project', 'proxyUrl', 'stableConfigSha256']
+      .map(key => [key, environment[key]])) };
+  const approvalId = identity('approval', approval);
+  mkdirSync(join(storeRoot, 'branch', 'commitments'), { recursive: true });
+  publishOnce(storeRoot, 'branch/approval.json', canonical(approval));
+  const store = openCommitments({ root: storeRoot, repository: repo, candidate: root, collection: 'branch', approvalId });
+  let head = store.retain({ approval: approvalId, collection: 'branch', sequence: 1, kind: 'genesis',
+    predecessor: null, associated: null, prefix: ledgerPrefix([], 0), count: 0, producer: 'fixture',
+    retainedAt: '2026-11-28T00:00:00.000Z' }, [], null).id;
+  const collection = openCollection(root, {
+    verifyEnvironment: () => ({ gitRevision, frozen: environment }),
+    fixtureRunners: { [scenario]: invoke },
+    fixtureProvenance: {
+      store, expectedHead: () => head, acceptHead: id => { head = id; },
+      observe: (trial, challenge) => ({ ...challenge, facts, observerDigest, trialId: trial.trialId, driverRunId: trial.driverRunId,
+        session: 'fixture', boot: 'fixture', clock: 'fixture', epoch: deriveEnvironmentEpoch({ boot: 'fixture', facts }, { fixture: true }), earliest: '1', completed: '2' }),
+      finalSample: observation => ({ ...observation, at: '3', launchSafe: true }),
+      postObserve: before => ({ ...before, earliest: '4', completed: '5' })
+    }
+  });
+  const outcomes = [];
+  for (const _arm of arms) outcomes.push(await collection.runNext());
+  const approved = canonical({ ...approval, schema: 'execution-approval/v1', candidate: root, commitmentRoot: storeRoot,
+    expectedHead: head, approvalId, assignments: (manifest.arms ?? manifest.pairs.flatMap(pair => pair.original.arms)).map(arm => arm.trialId),
+    execution: { source, revision: gitRevision, git: '/usr/bin/git', gitSha256: sha(readFileSync('/usr/bin/git')),
+      runtime: { node: process.version, execPath: process.execPath, sha256: sha(readFileSync(process.execPath)) },
+      launch: { cwd: repo } } });
+  const approvalPath = join(parent, 'approval.json');
+  writeFileSync(approvalPath, approved);
+  const input = join(parent, 'input.json');
+  write(input, { approvalPath, approvalSha256: sha(approved),
+    bootstrapSha256: source['tools/experiments/verified-collection-bootstrap.mjs'], root: repo, candidate: root });
+  const entry = join(repo, 'approved-branch.mjs');
+  writeFileSync(entry, `
+    import { analyzeApprovedWorkflowCollection } from './tools/experiments/analyze-workflow-collection.mjs';
+    import { readFileSync } from 'node:fs';
+    const input = JSON.parse(readFileSync(process.argv[2]));
+    try {
+      const report = await analyzeApprovedWorkflowCollection(input.candidate, input);
+      console.log(JSON.stringify({ audit: report.audit, provenance: report.provenance, scenarios: report.scenarios, pairs: report.pairs, rehearsalArms: report.rehearsalArms }));
+    } catch (error) { console.error(error.message); process.exitCode = 1; }
+  `);
+  const result = spawnSync(process.execPath, [entry, input], { cwd: repo, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+  assert.ifError(result.error);
+  return { result, outcomes };
+}
+
+test('C4-F04 serializes closed formal evidence with and without final certification', async t => {
+  const parent = mkdtempSync(join(tmpdir(), 'c4-closed-report-'));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const repo = join(parent, 'source');
+  const source = Object.fromEntries(executablePaths.map(path => {
+    const bytes = readFileSync(path);
+    mkdirSync(dirname(join(repo, path)), { recursive: true });
+    writeFileSync(join(repo, path), bytes);
+    return [path, sha(bytes)];
+  }));
+  const git = join(parent, 'git-read-fixture');
+  writeFileSync(git, `#!/bin/sh
+case "$4 $5" in
+  "rev-parse HEAD") echo '${gitRevision}';;
+  "status --porcelain=v1") exit 0;;
+  *) exit 2;;
+esac
+`, { mode: 0o700 });
+  const entry = join(parent, 'report.mjs');
+  writeFileSync(entry, `
+    import { analyzeApprovedWorkflowCollection, writeWorkflowReports } from ${JSON.stringify('file://' + join(repo, 'tools/experiments/analyze-workflow-collection.mjs'))};
+    const input = JSON.parse(process.argv[2]);
+    try {
+      const report = await analyzeApprovedWorkflowCollection(input.candidate, input);
+      writeWorkflowReports(report, input.out, { analysisGitRevision: '${gitRevision}', analysisTimestamp: '2026-11-28T00:00:00.000Z' });
+    } catch (error) { console.error(error.stack); process.exitCode = 1; }
+  `);
+  const time = new Date('2026-11-28T00:00:00.000Z');
+  const at = time.toISOString();
+  const facts = { schema: 's1-rehearsal-environment/v1', gitRevision, host: frozen.host, kernel: 'offline',
+    project: frozen.project, proxyUrl: frozen.proxyUrl, composeConfigSha256: frozen.composeConfigSha256,
+    stableConfigSha256: frozen.stableConfigSha256, composeFiles: ['compose.yaml', 'compose.comparison.yaml'],
+    tools: { node: 'fixture', docker: 'fixture', compose: 'fixture', flock: 'fixture' },
+    network: { id: sha('fixture network'), name: 'fixture', driver: 'bridge' },
+    volume: { name: 'fixture', driver: 'local', mountpoint: '/fixture', createdAt: at },
+    services: Object.fromEntries(['app', 'candidate', 'db', 'nginx'].map(role => [role, {
+      containerId: sha(role), imageId: 'sha256:' + sha('image:' + role),
+      runtime: { os: 'linux', architecture: 'x64', startedAt: at, restartCount: 0, mounts: [], ports: [] }
+    }])) };
+  for (const variant of ['matching-epoch', 'different-epoch', 'qualification', 'missing-gate', 'substituted-gate', 'contradictory-epoch', 'partial-contradictory-epoch']) {
+    const distinctEpoch = variant === 'different-epoch';
+    const qualification = variant === 'qualification';
+    const mode = qualification ? 'qualification' : 'formal';
+    const trialPath = qualification ? 'qualification-evidence' : 'trial-evidence';
+    const environment = qualification ? { ...frozen, project: 'health-aware-workflow-comparison' } : frozen;
+    const manifest = qualification ? generateRehearsalManifest({ sessionId: 'c4-fixture', gitRevision, frozen: environment,
+      arms: [{ scenario: 'S1', arm: 'H' }] }) : generateCollectionManifest({ seed: '01', gitRevision, frozen: environment });
+    const assignments = manifest.arms ?? manifest.pairs.flatMap(pair => pair.original.arms);
+    const observedFacts = { ...facts, project: environment.project };
+    const negative = ['missing-gate', 'substituted-gate', 'contradictory-epoch', 'partial-contradictory-epoch'].includes(variant);
+    const scope = join(parent, variant);
+    const root = join(scope, 'candidate');
+    const storeRoot = join(scope, 'store');
+    const collection = 'isolated-replay';
+    mkdirSync(join(root, 'ledger'), { recursive: true });
+    mkdirSync(join(root, trialPath));
+    const wrapper = JSON.stringify({ mode, manifest });
+    writeFileSync(join(root, 'manifest.json'), wrapper);
+    const retained = { collection, mode, manifestSha256: sha(wrapper),
+      environmentSha256: identity('approved-environment', observedFacts),
+      contractSha256: source['tools/experiments/formal-evidence-contract.json'], reviewers: ['fixture'],
+      configuration: Object.fromEntries(['composeConfigSha256', 'project', 'proxyUrl', 'stableConfigSha256']
+        .map(key => [key, environment[key]])) };
+    const approvalId = identity('approval', retained);
+    mkdirSync(join(storeRoot, collection, 'commitments'), { recursive: true });
+    publishOnce(storeRoot, collection + '/approval.json', canonical(retained));
+    const store = openCommitments({ root: storeRoot, repository: repo, candidate: root, collection, approvalId });
+    let head = store.retain({ approval: approvalId, collection, sequence: 1, kind: 'genesis',
+      predecessor: null, associated: null, prefix: ledgerPrefix([], 0), count: 0, producer: 'fixture', retainedAt: at }, [], null).id;
+    const records = [];
+    const record = (fields, kind) => {
+      const event = { ...fields, sequence: records.length + 1, recordedAt: at, mode, manifestHash: sha(wrapper) };
+      const bytes = canonical(event);
+      writeFileSync(join(root, 'ledger', String(event.sequence).padStart(6, '0') + '.json'), bytes);
+      records.push(bytes);
+      if (kind) head = retainTransition(store, records, head, kind, { producer: 'fixture', time }).id;
+      return event;
+    };
+    for (const [index, trial] of assignments.slice(0, negative ? 1 : undefined).entries()) {
+      const { trialId, driverRunId, scenario, arm } = trial;
+      const evidenceRoot = join(root, trialPath);
+      const directory = join(evidenceRoot, trialId);
+      const before = { attemptId: 'observation-' + trialId, challenge: 'challenge-' + trialId, trialId, driverRunId,
+        observerDigest: source['tools/experiments/rehearsal-environment.mjs'], facts: observedFacts,
+        boot: '00000000-0000-0000-0000-000000000000', session: 'offline', clock: 'process.hrtime.bigint',
+        earliest: '1', completed: '2', hostRuntime: { os: 'linux', architecture: distinctEpoch && index === 0 ? 'arm64' : 'x64' },
+        database: { database: 'fixture', defaultIsolation: 'read committed', serverEncoding: 'UTF8', oid: 1,
+          maxConnections: 100, serverVersion: '17', postmasterStart: at, systemIdentity: null,
+          readOnly: true, inRecovery: false, allowedIdleClients: 0 } };
+      before.epoch = deriveEnvironmentEpoch(before);
+      const observationId = identity('observation', before);
+      publishOnce(root, 'observation-' + observationId + '.json', canonical(before));
+      const start = record({ type: 'start', trial, evidencePath: directory, pid: 1, host: 'offline', observationId }, 'admission');
+      const startHash = sha(records.at(-1));
+      const intent = record({ type: 'dispatch_intent', trialId, startedAt: start.sequence, admissionId: head });
+      const sample = { at: '3', boot: before.boot, clock: before.clock, session: before.session, epoch: before.epoch, launchSafe: true };
+      const account = accountRunnerEvidence({ preflight: () => ({ ok: true }),
+        startDriver: (_args, receive) => { receive({}); return { finished: Promise.resolve({ exitCode: 0 }) }; },
+        deploy: () => ({ exitCode: 1 }), writeFault: () => ({ exitCode: 0 }), reset: () => ({ cleared: true }) }, scenario, trialId);
+      account.ops.preflight();
+      await account.ops.startDriver([], () => {}).finished;
+      if (scenario === 'S2') account.ops.writeFault();
+      account.ops.deploy();
+      account.observe(() => {});
+      account.ops.reset();
+      const outcome = syntheticTrial(scenario, { arm, trialId, evidenceRoot, frozen: environment }, { modern: true, failure: true });
+      account.finish(outcome, true);
+      if (variant === 'partial-contradictory-epoch') rmSync(join(directory, 'driver.stdout.log'));
+      const seal = sealRunnerEvidence({ result: outcome, root, prefix: trialPath + '/' + trialId, trial,
+        postArm: { ...before, earliest: '4', completed: '5',
+          ...(variant.endsWith('contradictory-epoch') && { database: { ...before.database, postmasterStart: '2026-11-28T01:00:00.000Z' } })
+        } });
+      assert.equal(seal.disposition, variant === 'partial-contradictory-epoch' ? 'partial' : 'complete');
+      const artifactIndexId = indexIdentity(seal);
+      publishOnce(root, 'artifact-index-' + artifactIndexId + '.json', canonical(seal));
+      record({ type: 'outcome', trialId, startedAt: start.sequence, outcomeRef: join(directory, 'summary.json'), outcome,
+        sealDisposition: seal.disposition, artifactIndexId, ...(variant !== 'missing-gate' && {
+          dispatchGate: dispatchGate(observationId, startHash, variant === 'substituted-gate'
+            ? { ...intent, admissionId: 'substituted' } : intent, sample)
+        }) }, 'terminal');
+    }
+    if (!negative) record({ type: 'final_closure', coverage: 'complete', completedAssignments: assignments.length, shortfalls: [] }, 'closure');
+    const approval = canonical({ ...retained, schema: 'execution-approval/v1', candidate: root, commitmentRoot: storeRoot,
+      expectedHead: head, approvalId, assignments: assignments.map(trial => trial.trialId),
+      execution: { source, revision: gitRevision, git, gitSha256: sha(readFileSync(git)),
+        runtime: { node: process.version, execPath: process.execPath, sha256: sha(readFileSync(process.execPath)) },
+        launch: { cwd: repo } } });
+    const approvalPath = join(scope, 'expected.json');
+    writeFileSync(approvalPath, approval);
+    const output = join(scope, 'report');
+    const run = spawnSync(process.execPath, [entry, JSON.stringify({ approvalPath, approvalSha256: sha(approval),
+      bootstrapSha256: source['tools/experiments/verified-collection-bootstrap.mjs'], root: repo, candidate: root,
+      expectedClosure: negative ? undefined : head, out: output })], { cwd: repo, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+    assert.ifError(run.error);
+    if (negative) {
+      assert.equal(run.status, 1, run.stdout);
+      assert.match(run.stderr, {
+        'missing-gate': /Missing or malformed final dispatch gate/,
+        'substituted-gate': /Final dispatch gate binding differs/,
+        'contradictory-epoch': /Environment epoch differs from retained facts/,
+        'partial-contradictory-epoch': /Environment epoch differs from retained facts/
+      }[variant]);
+      continue;
+    }
+    assert.equal(run.status, 0, run.stderr);
+    const provenance = read(join(output, 'provenance.json'));
+    assert.equal(provenance.verification.mode, mode);
+    assert.equal(provenance.certification, distinctEpoch || qualification ? 'verified_closed_not_certified' : 'final_formal');
+    const markdown = readFileSync(join(output, 'summary.md'), 'utf8');
+    assert.match(markdown, qualification ? /Verified qualification/ : distinctEpoch
+      ? /Final formal certification was not established/ : /Verified final formal certification/);
+    assert.match(markdown, /Expected closure — verified at the commitment head/);
+    assert.match(markdown, /Closure coverage — complete/);
+    if (qualification) {
+      const serialized = read(join(output, 'qualification-arms.json'));
+      assert.equal(serialized.formalStatisticalContribution, false);
+      assert.equal(serialized.arms[0].scientificEligibility, 'excluded');
+      assert.equal(serialized.arms[0].metrics.failed_requests.status, 'observed');
+      assert.ok(!readdirSync(output).includes('matched-pairs.json'));
+    } else {
+      assert.deepEqual(read(join(output, 'matched-pairs.json')).map(item => item.acceptedPairs), distinctEpoch ? [7, 8, 8] : [8, 8, 8]);
+    }
+  }
 });

@@ -1,0 +1,80 @@
+{
+  "profile": "workflow-comparison-modern/v1",
+  "operator": {
+    "scenarios": [
+      "S2",
+      "S3"
+    ],
+    "arm": "C",
+    "delayNs": "10000000000",
+    "events": [
+      "operator_delay_scheduled",
+      "operator_delay_expired",
+      "operator_delay_wait_failed",
+      "operator_restore_not_invoked",
+      "operator_restore_invoked",
+      "operator_restore_returned"
+    ]
+  },
+  "driver": {
+    "intent": "driver_spawned",
+    "finalization": "driver_finished",
+    "reconciliation": "driver_clock_reconciliation",
+    "fixedArgs": [
+      "--rate",
+      "5",
+      "--duration",
+      "120",
+      "--warmup",
+      "5",
+      "--timeout",
+      "3000",
+      "--max-concurrency",
+      "50",
+      "--max-lateness",
+      "200"
+    ]
+  },
+  "stages": {
+    "S1": {
+      "deployment": true,
+      "fault": "not_applicable",
+      "monitorTiming": "monitor_decision_timing"
+    },
+    "S2": {
+      "deployment": true,
+      "fault": "pre_deployment",
+      "monitorTiming": "monitor_timing_received"
+    },
+    "S3": {
+      "deployment": true,
+      "fault": "post_rollout",
+      "monitorTiming": "monitor_timing_received"
+    }
+  },
+  "artifacts": {
+    "base": [
+      "events.jsonl",
+      "summary.json",
+      "classifier.json",
+      "post-arm-observation.json"
+    ],
+    "driverLogs": [
+      "driver.stdout.log",
+      "driver.stderr.log"
+    ],
+    "controllerLogs": [
+      "deployment.stdout.log",
+      "deployment.stderr.log"
+    ],
+    "monitorLogs": [
+      "monitor.stdout.log",
+      "monitor.stderr.log"
+    ],
+    "linked": [
+      "controller-deployment.json",
+      "controller-previous-nginx.conf",
+      "controller-candidate-nginx.conf"
+    ]
+  }
+}

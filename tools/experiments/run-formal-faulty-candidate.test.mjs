@@ -2,9 +2,14 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { replayRunnerBranch } from './analyze-workflow-collection.test.mjs';
+import { runFormalPostRolloutDegradation } from './run-formal-post-rollout-degradation.mjs';
 import { runFormalFaultyCandidate } from './run-formal-faulty-candidate.mjs';
+
+import { digest } from './provenance-records.mjs';
+import { sealRunnerEvidence, verifyIndexedBytes } from './provenance-seal.mjs';
 
 const second = 1_000_000_000n;
 const base = 1000n * second;
@@ -16,9 +21,9 @@ const stable = { http_status: 200, version: '1.0.0' };
 const faulty = { http_status: 500, version: '2.0.0' };
 
 async function fixture(t, cfg = {}) {
-  const evidenceRoot = await mkdtemp(join(tmpdir(), 'formal-s2-'));
-  t.after(() => rm(evidenceRoot, { recursive: true, force: true }));
-  const arm = cfg.arm ?? 'C';
+  const evidenceRoot = cfg.input?.evidenceRoot ?? await mkdtemp(join(tmpdir(), 'formal-s2-'));
+  if (!cfg.input) t.after(() => rm(evidenceRoot, { recursive: true, force: true }));
+  const arm = cfg.input?.arm ?? cfg.arm ?? 'C';
   let now = base;
   let flag = false;
   let state = clear;
@@ -29,6 +34,8 @@ async function fixture(t, cfg = {}) {
   let restoreCount = 0;
   let delayWaiting = false;
   let failingProbeStreak = 0;
+  let faultAt;
+  let releaseMonitor;
   const events = [];
   const queue = [];
   const schedule = (at, callback) => queue.push({ at, callback });
@@ -82,7 +89,7 @@ async function fixture(t, cfg = {}) {
         const path = join(arg('out'), runId);
         mkdirSync(path);
         writeFileSync(join(path, 'run.json'), JSON.stringify({
-          run_id: runId, status: duration === 120 ? 'complete' : 'incomplete', target_url: frozen.proxyUrl,
+          run_id: runId, ...(cfg.input && { git: { commit: 'a'.repeat(40), working_tree: 'clean' } }), status: duration === 120 ? 'complete' : 'incomplete', target_url: frozen.proxyUrl,
           options: { rate: 5, duration_seconds: 120, warmup_seconds: 5, timeout_ms: 3000,
             max_concurrency: 50, max_lateness_ms: 200 },
           clock_alignment: { ...clock,
@@ -93,10 +100,11 @@ async function fixture(t, cfg = {}) {
         const rows = Array.from({ length: 5 * duration }, (_, index) => {
           const ms = index * 200;
           const at = start + BigInt(ms) * 1_000_000n;
-          const exposed = switchedAt && at >= switchedAt && (!restoredAt || at < restoredAt);
+          const candidate = switchedAt && at >= switchedAt && (!restoredAt || at < restoredAt);
+          const exposed = candidate && (!cfg.postRollout || (faultAt && at >= faultAt));
           if (cfg.miss && ms === 15000) return [runId, index + 1, ms, '', '', '', '', 'missed', '', '', 'late', '', false].join(',');
           return [runId, index + 1, ms, ms, ms + 10, 0, 10, exposed ? 'http_error' : 'ok', exposed ? 500 : 200,
-            '', '', exposed ? '2.0.0' : '1.0.0', ms < 5000].join(',');
+            '', '', candidate ? '2.0.0' : '1.0.0', ms < 5000].join(',');
         });
         writeFileSync(join(path, 'requests.csv'), [header, ...rows].join('\n') + '\n');
         driver.resolve({ exitCode: duration === 120 ? 0 : 1 });
@@ -114,6 +122,19 @@ async function fixture(t, cfg = {}) {
       if (cfg.writeTimeout) return { timedOut: true, signal: 'SIGKILL', stdout: 'partial fault evidence' };
       return { exitCode: cfg.writeFails ? 1 : 0 };
     },
+    async writePostRolloutFault(_owner, onInvoke) {
+      if (cfg.refuseFault) state = { ...owner, deployment_id: 'other' };
+      const reason = onInvoke();
+      if (reason) return { reason, refused: true, exitCode: 1 };
+      if (cfg.unverifiedFault) {
+        flag = true;
+        return { exitCode: 0 };
+      }
+      faultAt = now;
+      flag = true;
+      releaseMonitor?.();
+      return { exitCode: 0, writeStartedNs: String(now) };
+    },
     async candidateProbe(path) {
       note(path);
       now += 20_000_000n;
@@ -127,6 +148,7 @@ async function fixture(t, cfg = {}) {
       note('probe');
       if (!invoke || state !== owner || (cfg.noAlert && (now - invoke) % (3n * second) === 0n) ||
           (cfg.lateAlert && now < invoke + BigInt(cfg.lateAlert) * second)) return stable;
+      if (cfg.postRollout && !flag) return { http_status: 200, version: '2.0.0' };
       if (cfg.operator && ++failingProbeStreak === 3 && arm === 'C') delayWaiting = true;
       return faulty;
     },
@@ -148,18 +170,22 @@ async function fixture(t, cfg = {}) {
     startMonitor(id, _horizon, publish) {
       const finished = Promise.withResolvers();
       note('monitor');
-      if (!cfg.hungMonitor) schedule(now + 4n * second, () => {
+      const scheduleRecovery = () => schedule(now + 4n * second, () => {
         const occurred = now;
         restoredAt = now + second;
         schedule(restoredAt, () => {
           state = clear;
           publish({ type: 'timing', value: { event: 'locked_degradation_confirmed',
             occurred_monotonic_ns: String(occurred), deployment_id: id } });
-          publish({ type: 'report', value: { status: 'ROLLED_BACK' } });
+          publish({ type: 'report', value: { status: 'ROLLED_BACK', ...(cfg.input && { deployment_id: id }) } });
           publish({ type: 'status', value: { status: 'ROLLED_BACK' } });
           finished.resolve({ exitCode: 0 });
         });
       });
+      if (!cfg.hungMonitor) {
+        if (cfg.postRollout) releaseMonitor = scheduleRecovery;
+        else scheduleRecovery();
+      }
       return { finished: finished.promise, stop() { note('monitor_stop'); } };
     },
     async restore(_arm, _id, capture, onInvoke) {
@@ -191,7 +217,9 @@ async function fixture(t, cfg = {}) {
     },
     async reset() { note('reset'); assert.equal(flag, false); assert.equal(state, clear); }
   };
-  const promise = runFormalFaultyCandidate({ arm, trialId: 'trial', evidenceRoot, frozen }, ops);
+  const runner = cfg.postRollout ? runFormalPostRolloutDegradation : runFormalFaultyCandidate;
+  const promise = runner(cfg.input ?? { arm, trialId: 'trial', evidenceRoot, accountEvidence: cfg.accountEvidence,
+    frozen: cfg.accountEvidence ? { ...frozen, stableConfigSha256: digest('stable configuration') } : frozen }, ops);
   let done = false;
   promise.then(() => { done = true; }, () => { done = true; });
   for (let iteration = 0; !done && iteration < 500; iteration++) {
@@ -419,4 +447,192 @@ test('delay failure or refusal never fabricates a restoration invocation or retu
     }
     if (operator.loseOwner) assert.equal(result.nextArmAllowed, false);
   }
+});
+
+
+function sealFixture(result, deployment = null, postArm = { fixture: true }) {
+  const root = dirname(result.directory);
+  const linked = join(root, 'linked');
+  if (deployment) {
+    const path = join(linked, deployment);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'deployment.json'), JSON.stringify({ deployment_id: deployment }));
+    writeFileSync(join(path, 'previous-nginx.conf'), 'stable configuration');
+    writeFileSync(join(path, 'candidate-nginx.conf'), 'candidate configuration');
+  }
+  return { root, index: sealRunnerEvidence({ result, root, prefix: 'trial',
+    trial: { trialId: result.trialId, driverRunId: result.runId, scenario: result.scenario, arm: result.arm },
+    linked: deployment ? linked : undefined, postArm }) };
+}
+
+
+test('S2 producer evidence seals the successful and adverse controller paths', async t => {
+  const success = await fixture(t, { accountEvidence: true });
+  const { root, index } = sealFixture(success.result, owner.deployment_id);
+  assert.equal(index.disposition, 'complete', JSON.stringify(index.producers));
+  const paths = index.artifacts.map(ref => ref.root + ':' + ref.path);
+  assert.equal(verifyIndexedBytes(index, { collection: root }, paths, paths)
+    .get('collection:trial/controller-previous-nginx.conf').toString(), 'stable configuration');
+
+  const adverse = await fixture(t, { arm: 'H', deployment: 'PROMOTION_FAILED', accountEvidence: true });
+  const adverseIndex = sealFixture(adverse.result, owner.deployment_id).index;
+  assert.equal(adverse.result.workflow.deployment, 'PROMOTION_FAILED');
+  assert.equal(adverseIndex.disposition, 'complete', JSON.stringify(adverseIndex.producers));
+});
+
+test('S2 producer evidence refuses unconfirmed owner and external probe closure', async t => {
+  const controller = await fixture(t, { accountEvidence: true, deployTimeout: true });
+  const partial = sealFixture(controller.result).index;
+  assert.equal(partial.disposition, 'partial');
+  assert.ok(Object.entries(partial.producers).some(([id, state]) => id.startsWith('controller-') && state === 'uncertain'));
+
+  const observer = await fixture(t, { accountEvidence: true, observerFails: true });
+  const probe = sealFixture(observer.result).index;
+  assert.equal(probe.disposition, 'partial');
+  assert.ok(Object.entries(probe.producers).some(([id, state]) => id.startsWith('external_probe-') && state === 'uncertain'));
+});
+
+
+test('approved runner branch S2 and S3 verify conventional restoration and S3 monitor recovery', async t => {
+  for (const [scenario, arm] of [['S2', 'H'], ['S2', 'C'], ['S3', 'C'], ['S3', 'H']]) await t.test(scenario + ' ' + arm, async sub => {
+    const { result, outcomes } = await replayRunnerBranch(sub, { scenario,
+      arms: [arm], owner: owner.deployment_id,
+      invoke: async input => (await fixture(sub, { input, postRollout: scenario === 'S3',
+        ...(input.arm === 'H' && scenario === 'S3' && { deployment: 'PROMOTED' }) })).result });
+    assert.ok(outcomes.every(outcome => outcome.sealDisposition === 'complete'), JSON.stringify(outcomes));
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.ok(report.audit.trials.every(trial => trial.provenance === 'verified_complete' &&
+      trial.classifierReplay === 'matched' && trial.issues.length === 0), result.stdout);
+    if (arm === 'C') assert.equal(outcomes[0].outcome.workflow.restore_outcome.outcome.status, 'RESTORED');
+    if (scenario === 'S2' && arm === 'H') {
+      const { workflow, validity, nextArmAllowed } = outcomes[0].outcome;
+      assert.equal(workflow.deployment, 'PROMOTION_BLOCKED');
+      assert.equal(workflow.prevention.status, 'successful_prevention');
+      assert.equal(report.rehearsalArms[0].metrics.recovery_success.status, 'not_applicable');
+      assert.equal(workflow.recovery.primary.status, 'not_applicable');
+      assert.equal(validity.status, 'valid');
+      assert.equal(nextArmAllowed, true);
+    }
+  });
+});
+
+test('approved runner branch preserves failed waits and incomplete restoration without recovery credit', async t => {
+  for (const [label, options] of [
+    ['failed wait', { operator: { fail: true } }],
+    ['refused ownership', { operator: { loseOwner: true } }],
+    ['incomplete restore', { restoreTimeout: true }]
+  ]) await t.test(label, async sub => {
+    let events;
+    const { result, outcomes } = await replayRunnerBranch(sub, { scenario: 'S2', arms: ['C'],
+      owner: owner.deployment_id, invoke: async input => {
+        const execution = await fixture(sub, { input, ...options });
+        events = execution.log;
+        return execution.result;
+      } });
+    const returned = events.find(event => event.event === 'operator_restore_returned');
+    assert.equal(Boolean(returned), label === 'incomplete restore');
+    if (returned) {
+      assert.equal(returned.outcome, null);
+      assert.equal(returned.execution.timed_out, true);
+    }
+    assert.equal(events.some(event => event.event === 'operator_restore_invoked'), label === 'incomplete restore');
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    const [trial] = report.audit.trials;
+    const { metrics } = report.rehearsalArms[0];
+    assert.equal(outcomes[0].outcome.workflow.recovery.primary.status, 'no_in_window_recovery');
+    if (label === 'failed wait') {
+      assert.equal(metrics.recovery_success.status, 'observed');
+      assert.equal(metrics.recovery_success.value, 'no_in_window_recovery');
+      assert.equal(metrics.recovery_time.status, 'censored');
+      assert.equal(metrics.observed_downtime.status, 'censored');
+      assert.equal(metrics.failed_requests.value, 300);
+    } else {
+      assert.equal(outcomes[0].sealDisposition, 'partial');
+      assert.equal(report.audit.collectionState, 'reset_blocked');
+      assert.equal(metrics.recovery_success.status, 'missing');
+      assert.equal(metrics.recovery_time.status, 'missing');
+      assert.equal(metrics.observed_downtime.status, 'missing');
+    }
+    assert.equal(trial.provenance, outcomes[0].sealDisposition === 'complete' ? 'verified_complete' : 'verified_partial',
+      JSON.stringify(trial));
+  });
+});
+
+test('approved runner branch rejects stripped or conflicting operator links sealed with matching hashes', async t => {
+  for (const mutation of ['expiry', 'owner', 'stripped']) await t.test(mutation, async sub => {
+    const { result, outcomes } = await replayRunnerBranch(sub, { scenario: 'S2', arms: ['C'],
+      owner: owner.deployment_id, invoke: async input => {
+        const execution = await fixture(sub, { input });
+        const events = execution.log.flatMap(event => {
+          if (mutation === 'expiry' && event.event === 'operator_restore_invoked')
+            return [{ ...event, expiry_id: 'substituted' }];
+          if (mutation === 'owner' && event.event === 'operator_delay_scheduled')
+            return [{ ...event, deployment_id: 'different-owner' }];
+          if (mutation === 'stripped' && event.event.startsWith('operator_')) return [];
+          return [event];
+        });
+        writeFileSync(join(execution.result.directory, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n');
+        return execution.result;
+      } });
+    assert.equal(outcomes[0].sealDisposition, 'complete');
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /operator_delay_lifecycle_conflict|corroborated_operator_branch_required/);
+  });
+});
+
+test('approved runner branch S3 rejects sealed evidence with substituted candidate verification or fault linkage', async t => {
+  for (const target of ['candidate_externally_verified', 'fault_write_acknowledged']) await t.test(target, async sub => {
+    const { result, outcomes } = await replayRunnerBranch(sub, { scenario: 'S3', arms: ['C'],
+      owner: owner.deployment_id, invoke: async input => {
+        const execution = await fixture(sub, { input, postRollout: true });
+        assert.ok(execution.log.some(event => event.event === target));
+        const events = execution.log.filter(event => event.event !== target);
+        writeFileSync(join(execution.result.directory, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n');
+        return execution.result;
+      } });
+    assert.equal(outcomes[0].sealDisposition, 'complete');
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /Modern evidence contract failed/);
+  });
+});
+
+test('approved runner branch S3 retains actual fault refusal and unverified acknowledgement', async t => {
+  for (const fault of ['refuseFault', 'unverifiedFault']) await t.test(fault, async sub => {
+    const { result, outcomes } = await replayRunnerBranch(sub, { scenario: 'S3', arms: ['C'],
+      owner: owner.deployment_id, invoke: async input =>
+        (await fixture(sub, { input, postRollout: true, [fault]: true })).result });
+    const [terminal] = outcomes;
+    assert.equal(terminal.outcome.origin, undefined);
+    assert.equal(terminal.outcome.preparation.acknowledgment, null);
+    assert.equal(terminal.outcome.preparation.status, fault === 'refuseFault' ? 'stage_not_reached' : 'write_ack_uncertain');
+    assert.equal(terminal.outcome.nextArmAllowed, false);
+    assert.equal(terminal.sealDisposition, 'partial');
+    assert.equal(result.status, 0, result.stderr);
+    const [trial] = JSON.parse(result.stdout).audit.trials;
+    assert.equal(trial.provenance, 'verified_partial');
+  });
+});
+
+test('approved runner branch rejects hash-matching mutations to failed wait and refusal links', async t => {
+  for (const [label, operator, target, mutation] of [
+    ['substituted wait schedule', { fail: true }, 'operator_delay_wait_failed', { schedule_id: 'substituted' }],
+    ['conflicting refusal owner', { loseOwner: true }, 'operator_restore_not_invoked', { deployment_id: 'conflicting' }],
+    ['stripped refusal lifecycle', { loseOwner: true }, 'operator_restore_not_invoked', null]
+  ]) await t.test(label, async sub => {
+    const { result } = await replayRunnerBranch(sub, { scenario: 'S2', arms: ['C'],
+      owner: owner.deployment_id, invoke: async input => {
+        const execution = await fixture(sub, { input, operator });
+        assert.ok(execution.log.some(event => event.event === target));
+        const events = mutation
+          ? execution.log.map(event => event.event === target ? { ...event, ...mutation } : event)
+          : execution.log.filter(event => !event.event.startsWith('operator_'));
+        writeFileSync(join(execution.result.directory, 'events.jsonl'),
+          events.map(event => JSON.stringify(event)).join('\n') + '\n');
+        return execution.result;
+      } });
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /operator_delay_lifecycle_conflict|corroborated_operator_branch_required/);
+  });
 });

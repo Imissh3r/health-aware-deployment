@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { accountRunnerEvidence } from './provenance-seal.mjs';
 import { classifyWorkflowClient } from './workflow-client-classifier.mjs';
 import { command, controllerResult, driverLifecycle, liveAdapters, readWorkload } from './run-formal-healthy-release.mjs';
 
@@ -54,7 +55,7 @@ export function runFormalFaultyCandidate(input, adapters) {
   return runFormalFaultScenario(input, adapters);
 }
 
-export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, frozen }, adapters, postRollout) {
+export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, frozen, accountEvidence, producerHandoff }, adapters, postRollout) {
   const scenario = postRollout ? 'S3' : 'S2';
   const url = typeof frozen?.proxyUrl === 'string' ? URL.parse(frozen.proxyUrl) : null;
   if (!['H', 'C'].includes(arm) || !identifier(trialId) || !evidenceRoot ||
@@ -66,7 +67,10 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
   }
   const environment = { project: frozen.project, proxyUrl: url.href,
     stableConfigSha256: frozen.stableConfigSha256, environmentFingerprint: frozen.environmentFingerprint };
-  const ops = adapters ?? faultyCandidateAdapters(environment, postRollout?.faultBudget);
+  if (accountEvidence && !adapters) throw new Error('Accounted production dispatch is locked');
+  const baseOps = adapters ?? faultyCandidateAdapters(environment, postRollout?.faultBudget);
+  const accounting = accountEvidence && accountRunnerEvidence(baseOps, scenario, trialId, producerHandoff);
+  const ops = accounting ? accounting.ops : baseOps;
   const directory = resolve(evidenceRoot, trialId);
   mkdirSync(resolve(evidenceRoot), { recursive: true });
   mkdirSync(directory);
@@ -376,7 +380,7 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
       record('preparation_tolerance_checked', { breached: breach, limit_ms: 5000, ...elapsed(confirmed, origin) }, invoked);
     }
     deployTask = deploymentResult(invocation);
-    observerTask = observe();
+    observerTask = accounting ? accounting.observe(observe) : observe();
   }
 
   try {
@@ -393,19 +397,22 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
       const arrival = record('driver_start_notification_received', { payload });
       if (++notifications === 1) notification.resolve({ payload, arrival });
     });
+    accounting?.driverBoundary(driver.hardStopAt);
     driverDone = driver.finished.then(raw => {
       const at = ops.now();
       driverExit = record('driver_finished', { execution: capture('driver', raw) }, at);
       settlementDeadline = at + SETTLEMENT;
       closeAdmission('driver_exit', driverExit);
+      accounting?.observerBoundary(settlementDeadline);
       return null;
     });
     bracket = startClock(await untilOr(ops, spawned + STARTUP, Promise.race([notification.promise, driverDone])), spawned, runId);
     if (!bracket) throw new Error('Missing, late, or invalid Driver V1 startup notification');
     horizon = BigInt(bracket.start_before_ns) + DURATION;
-    void ops.waitUntil(horizon, admissionTimer.signal).then(() => {
+    const waitForAdmission = () => ops.waitUntil(horizon, admissionTimer.signal).then(() => {
       if (ops.now() >= horizon) closeAdmission('prospective_limit_reached');
     }, () => { if (!admissionTimer.signal.aborted) closeAdmission('admission_timer_failed'); });
+    void (accounting ? accounting.admission(waitForAdmission) : waitForAdmission());
     const warm = BigInt(bracket.start_after_ns) + WARMUP;
     await untilOr(ops, warm, driverDone);
     readiness(postRollout ? 'before_deployment' : 'before_fault', warm);
@@ -820,6 +827,7 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
     cleanup, reset, nextArmAllowed: reset.status === 'verified', classifier: 'classifier.json'
   };
   save('summary.json', JSON.stringify(result, null, 2) + '\n');
+  accounting?.finish(result, settled);
   return result;
 }
 

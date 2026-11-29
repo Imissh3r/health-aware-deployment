@@ -271,3 +271,21 @@ Any future concurrency or unattended model requires separate approval and an enf
 The prospective `trigger_admission_limit_ns` is the conservative schedule horizon, while `trigger_admission_closure` records the parent observing closure. Historical S3 `trigger_admission_end_ns` was only a prospective limit. Driver lifecycle evidence distinguishes the last observed slot, last completion, drain bounds and process exit. A complete final-slot drain may precede the nominal horizon. Parent stop requests and worker closure observations are separate events. Worker closure records an observed local transition when available, not an assumed IPC delivery timestamp.
 
 The health-aware worker checks admission at lock entry and again before calling the original rollback operation, after the lock-held ownership and degradation checks. Closure that wins before the final gate prevents rollback and suppresses an actionable confirmation marker for that refused operation. Already-admitted operations retain ownership and may settle under the existing guard. The 30-second settlement deadline remains anchored to observed Driver finalization, and unresolved operations block normal cleanup and continuation.
+
+### Approved offline provenance
+
+The verified bootstrap checks separately approved source, runtime, manifest
+and scope before importing the execution coordinator. Production operations
+and real-runner invocation remain locked. Production database transport and
+runtime qualification are pending.
+
+The isolated execution path retains an admission commitment before durable
+dispatch intent. After intent publication, it validates the final freshness
+sample and records it in memory before synchronous invocation. The terminal
+or interruption record and its commitment retain that evidence when available.
+An intent or an absent final sample cannot establish dispatch. Uncertain
+termination or process loss retains the hold and consumed identity. The
+observer, post-arm check and WP5 derive the epoch from retained material
+identities, excluding permitted idle-client count changes.
+
+The existing rehearsal launchers retain their historical behavior.

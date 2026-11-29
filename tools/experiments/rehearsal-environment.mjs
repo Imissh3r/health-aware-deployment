@@ -1,11 +1,13 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
-import { hostname, release } from 'node:os';
+import { arch, hostname, platform, release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { generateRehearsalManifest, initializeCollection, openCollection } from './formal-collection.mjs';
+import { deriveEnvironmentEpoch, ObservationUnresolved, observeDatabase, verifyEnvironmentEpoch } from './provenance-admission.mjs';
+import { isDigest, isId } from './provenance-records.mjs';
 
 const exec = promisify(execFile);
 const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -104,14 +106,18 @@ function composeSummary(model, root) {
 }
 
 export async function observeRehearsalEnvironment({
-  root = repo, env = process.env, host = hostname(), kernel = release(), command = executeCommand
+  root = repo, env = process.env, host = hostname(), kernel = release(), command = executeCommand, provenance = false
 } = {}) {
   const call = async (file, args) => {
     try { return (await command(file, args, { cwd: root, env })).trim(); }
-    catch { throw new Error('Read-only dependency or metadata command failed: ' + file + ' ' + args[0]); }
+    catch {
+      if (provenance) throw new ObservationUnresolved('Metadata command termination is unconfirmed');
+      throw new Error('Read-only dependency or metadata command failed: ' + file + ' ' + args[0]);
+    }
   };
   const json = async (file, args) => {
-    try { return JSON.parse(await call(file, args)); }
+    const output = await call(file, args);
+    try { return JSON.parse(output); }
     catch { throw new Error('Could not read valid metadata: ' + file + ' ' + args[0]); }
   };
   const gitRevision = await call('git', ['rev-parse', 'HEAD']);
@@ -177,6 +183,14 @@ export async function observeRehearsalEnvironment({
     check(Object.entries(model.services[service].environment ?? {}).every(([key, value]) =>
       typeof value === 'string' && actualEnv[key] === value), 'Effective environment differs: ' + service);
     observed[service] = { containerId: container.Id, imageId: container.Image };
+    if (provenance) {
+      check(typeof image.Os === 'string' && typeof image.Architecture === 'string' &&
+        Number.isFinite(Date.parse(container.State.StartedAt)) &&
+        Number.isSafeInteger(container.RestartCount) && container.RestartCount >= 0,
+      'Container platform or runtime epoch unavailable: ' + service);
+      observed[service].runtime = { os: image.Os, architecture: image.Architecture,
+        startedAt: container.State.StartedAt, restartCount: container.RestartCount, mounts, ports };
+    }
   }
   check(await call('docker', [...compose, 'port', 'nginx', '80']) === '127.0.0.1:18080', 'Comparison proxy binding differs');
   const stablePath = join(root, 'runtime/nginx/conf.d/default.conf');
@@ -234,4 +248,41 @@ export async function launchReviewedRehearsal({ action, sessionId, gitRevision, 
   const outcome = await collection.runNext();
   const { status } = collection.inspect();
   return { action, directory, trialId: manifest.arms[0].trialId, event: outcome.type, status };
+}
+
+
+export async function observeProvenanceEnvironment({
+  trialId, driverRunId, observerDigest, session, database, expectedDatabase, allowedClient,
+  attemptId = randomUUID(), challenge = randomUUID(),
+  metadata = observeRehearsalEnvironment, bootIdentity = async () =>
+    (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim(),
+  now = () => process.hrtime.bigint()
+}) {
+  check([trialId, driverRunId, session, attemptId, challenge].every(isId) && isDigest(observerDigest), 'Invalid scoped observation identity');
+  check(typeof database === 'function', 'Qualified database observation adapter unavailable');
+  const earliest = now();
+  const boot = await bootIdentity();
+  check(typeof boot === 'string' && /^[0-9a-f-]{36}$/.test(boot), 'Host boot identity unavailable');
+  const collected = await metadata({ provenance: true });
+  check(services.every(service => collected.facts?.services?.[service]?.runtime), 'Incomplete actual role observation');
+  const databaseFacts = await observeDatabase(database, { expected: expectedDatabase, allowedClient, now });
+  check(await bootIdentity() === boot, 'Host rebooted during observation');
+  const completed = now();
+  check(completed >= earliest, 'Observation clock reversed');
+  const hostRuntime = { os: platform(), architecture: arch() };
+  return { attemptId, challenge, trialId, driverRunId, observerDigest,
+    session, boot, clock: 'process.hrtime.bigint', earliest: String(earliest), completed: String(completed),
+    epoch: deriveEnvironmentEpoch({ boot, hostRuntime, facts: collected.facts, database: databaseFacts }),
+    facts: collected.facts, hostRuntime, database: databaseFacts };
+}
+
+
+export function verifyPostArmEnvironment(before, after) {
+  verifyEnvironmentEpoch(before);
+  verifyEnvironmentEpoch(after);
+  check(before.trialId === after.trialId && before.driverRunId === after.driverRunId &&
+    before.boot === after.boot && before.session === after.session && before.clock === after.clock &&
+    before.epoch === after.epoch && BigInt(after.earliest) >= BigInt(before.completed),
+  'Post-arm environment or observation epoch differs');
+  return after;
 }

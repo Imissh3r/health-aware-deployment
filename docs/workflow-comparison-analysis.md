@@ -14,7 +14,7 @@ The output directory must be new and outside the collection, with an existing pa
 
 The audit regenerates the seeded manifest via WP4, validates the numbered ledger and replays its start, outcome, replacement and reconciliation rules. It checks canonical trial evidence paths and rejects symlinks in inspected evidence paths. It compares each terminal ledger outcome with its on-disk summary, checks runner identity and environment fields, traces referenced events, checks observer streak and monitor timing sources, and compares controller deployment stdout with the recorded outcome. It hashes the raw Driver V1 artifacts against the classifier's references, checks the start notification against the final clock metadata, compares Driver Git provenance when present, and replays the approved client classifier. The audit checks the Compose digest when its referenced snapshot is available in the collection. External or opaque references are reported as unverifiable and are never followed.
 
-A hash computed during analysis describes the bytes read. A `verified` artifact has a matching recorded digest. `missing`, `inconsistent`, and `corrupted` identify absence, contradictory records and invalid or hash-mismatched bytes respectively. `unverifiable` identifies provenance without an independent recorded digest. Relationship checks can corroborate an artifact with no independently published hash. WP4 does not independently bind every artifact, the collected environment, or executed source bytes. Its per-trial Driver hashes support consistency checks but cannot authenticate a coordinated rewrite of the raw inputs and their references.
+A hash computed during analysis describes the bytes read. A `verified` artifact has a matching recorded digest. `missing`, `inconsistent`, and `corrupted` identify absence, contradictory records and invalid or hash-mismatched bytes respectively. `unverifiable` identifies provenance without an independent recorded digest. Relationship checks can corroborate an artifact with no independently published hash. Historical and unverified inputs retain their original per-trial consistency checks. Approved modern replay verifies the approved scope, executable source, environment observation and committed artifact identities against separately supplied expectations.
 
 `not_produced` identifies the two absent Driver artifacts of a corroborated S3 preflight failure. WP5 requires the original linked terminal outcome and matching invalid summary, the runner's ordered preflight failure, stage-not-reached, settlement and unsuccessful clock-check events, and the canonical classifier references with null digests and recorded ENOENT errors. Driver invocation before a startup notification, conflicting lifecycle evidence, unexpected stage artifacts and unsafe paths receive ordinary integrity checks. Existing files without a bound digest remain unverifiable.
 
@@ -46,7 +46,7 @@ The API accepts an explicit analysis Git revision and ISO timestamp for reproduc
 
 ## Remaining collection gates
 
-Gate D must rehearse audit ingestion on actual runner output and confirm prospective clock evidence, intervention logging, environment snapshot capture and finalization across cleanup and recovery branches. Gate E must bind sanitized environment snapshots and executable and artifact digests to the authorized manifest or a separately approved provenance record, settle how an archived collection preserves or maps WP4's absolute paths, and define structured metric-scoped adjudication for cases outside the implemented review rules. An unverifiable provenance report cannot serve as a freeze certification.
+Gate D must rehearse audit ingestion on actual runner output and confirm prospective clock evidence, intervention logging, environment snapshot capture and finalization across cleanup and recovery branches. Approved replay uses separately retained expectations and an explicitly approved relocation mapping when applicable. An unresolved metric review cannot establish formal eligibility. An unverifiable provenance report cannot serve as a freeze certification.
 
 ## Rehearsal reports
 
@@ -59,3 +59,19 @@ New conventional traces retain a linked delay schedule, successful wait completi
 New lifecycle summaries separate the prospective trigger limit from actual parent closure, monitor stop requests, and observed worker enforcement. The historical S3 `trigger_admission_end_ns` represented a limit. A historical report without the new lifecycle evidence has null lifecycle support. Driver drain bounds and final-slot evidence remain separate from process exit and the operation settlement deadline. A matched client outcome cannot establish reset or settled ownership.
 
 Structured diagnostics enrich the existing preflight `runner_error` event without adding an event to the pre-Driver failure sequence. Fields are bounded to the check or endpoint role, known deadline, expected and observed status/version, observed elapsed time, error category and failed predicate. Unavailable properties remain null. Response bodies, arbitrary error text and stderr are not diagnostic fields. The original five-event historical shape and Package A expected-absence criteria continue to apply.
+
+### Approved offline replay and reports
+
+An approved replay verifies the expected commitment head, the final admission
+gate sample for completed trials, and epochs derived from the retained material
+facts. The existing eligibility and aggregation checks use the verified trial
+evidence. Final formal certification also requires the separately expected
+closure and complete eligible scope. Verified qualification reports serialize
+individual metrics and supporting fields in `qualification-arms.json` and
+exclude these arms from formal statistics. Synthetic reports are identified as
+test evidence. Historical rehearsal output keeps its existing file layout.
+
+Separately retained researcher-controlled commitments support procedural
+consistency and evidence-integrity verification. They do not constitute
+independent witnessing or protection against deliberate replacement of all
+researcher-controlled copies.

@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import fs, { cpSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { candidatePreflightChecks, monitorAdmission, preflightDiagnostic, runFormalHealthyRelease } from './run-formal-healthy-release.mjs';
+import { syncBuiltinESMExports } from 'node:module';
+import { generateCollectionManifest, generateRehearsalManifest, initializeCollection, openCollection } from './formal-collection.mjs';
+import { ledgerPrefix, openCommitments } from './provenance-receipts.mjs';
+import { candidatePreflightChecks, monitorAdmission, preflightDiagnostic, readWorkload, runFormalHealthyRelease } from './run-formal-healthy-release.mjs';
+import { runFormalFaultyCandidate } from './run-formal-faulty-candidate.mjs';
+import { replayRunnerBranch } from './analyze-workflow-collection.test.mjs';
 import { observeProxy } from '../controller/observe-proxy.mjs';
+
+import { deriveEnvironmentEpoch } from './provenance-admission.mjs';
+import { canonical, digest, identity, publishOnce } from './provenance-records.mjs';
+import { sealRunnerEvidence, verifyRunnerSeal } from './provenance-seal.mjs';
 
 const second = 1_000_000_000n;
 const base = 1_000n * second;
@@ -18,14 +27,15 @@ const owner = { deployment_id: 'fixture-deployment', pending_deployment_id: null
 const success = version => ({ http_status: 200, version });
 
 async function fixture(t, config = {}) {
-  const evidenceRoot = await mkdtemp(join(tmpdir(), 'formal-s1-'));
-  t.after(() => rm(evidenceRoot, { recursive: true, force: true }));
-  const arm = config.arm ?? 'H';
+  const evidenceRoot = config.input?.evidenceRoot ?? await mkdtemp(join(tmpdir(), 'formal-s1-'));
+  if (!config.input) t.after(() => rm(evidenceRoot, { recursive: true, force: true }));
+  const arm = config.input?.arm ?? config.arm ?? 'H';
   let now = base;
   let state = clear;
   let deployAt;
   let stopped = false;
   let monitorStops = 0;
+  let faulted = false;
   const tasks = [];
   const trace = [];
   const schedule = (at, callback) => tasks.push({ at, callback });
@@ -63,7 +73,7 @@ async function fixture(t, config = {}) {
       if (!config.noNotification) {
         schedule(start + 20n, () => onMessage({ event: 'driver_start', run_id: runId, clock_alignment: projection }));
       }
-      schedule(finishAt, () => {
+      const finish = () => {
         if (stopped) return;
         trace.push(['driver_finish', now]);
         const output = join(arg('out'), runId);
@@ -74,7 +84,7 @@ async function fixture(t, config = {}) {
         };
         const duration = config.finish ?? 120;
         const complete = duration >= 120 || config.finalSlotDrain;
-        const run = { run_id: runId, status: complete ? 'complete' : 'incomplete',
+        const run = { run_id: runId, ...(config.approved && { git: { commit: 'a'.repeat(40), working_tree: 'clean' } }), status: complete ? 'complete' : 'incomplete',
           options, target_url: frozen.proxyUrl,
           clock_alignment: { ...projection,
             ...(config.badFinalClock && { start_before_ns: String(start - 11n) }),
@@ -93,9 +103,13 @@ async function fixture(t, config = {}) {
           return [runId, index + 1, ms, ms, ms + 10, 0, 10, 'ok', 200, '', '', version, ms < 5000].join(',');
         });
         writeFileSync(join(output, 'requests.csv'), [header, ...rows].join('\n') + '\n');
-        finished.resolve({ exitCode: complete ? 0 : 1 });
+        finished.resolve(config.unconfirmedDriver ? { signal: 'SIGTERM' } : { exitCode: complete ? 0 : 1 });
+      };
+      schedule(finishAt, () => {
+        if (config.pending === 'driver') void config.release.promise.then(finish);
+        else finish();
       });
-      return { finished: finished.promise, stop() { stopped = true; finished.resolve({ signal: 'SIGTERM' }); } };
+      return { finished: finished.promise, hardStopAt: now + 160n * second, stop() { stopped = true; finished.resolve({ signal: 'SIGTERM' }); } };
     },
     driverRunning() {
       if (config.slowWarmup) now += 75n * second;
@@ -128,7 +142,11 @@ async function fixture(t, config = {}) {
       const done = Promise.withResolvers();
       if (config.regression) schedule(deployAt + 10n * second, () => {
         state = clear;
-        report({ type: 'report', value: { status: 'ROLLED_BACK' } });
+        if (config.approved) report({ type: 'timing', value: { event: 'locked_degradation_confirmed',
+          occurred_monotonic_ns: String(now), deployment_id: owner.deployment_id } });
+        report({ type: 'report', value: { status: 'ROLLED_BACK',
+          ...(config.approved && { deployment_id: owner.deployment_id }) } });
+        if (config.approved) report({ type: 'status', value: { status: 'ROLLED_BACK' } });
         done.resolve({ exitCode: 0 });
       });
       if (config.foreignOwner) schedule(deployAt + 30n * second, () => {
@@ -139,9 +157,22 @@ async function fixture(t, config = {}) {
         monitorStops++;
         trace.push(['monitor_stop', now]);
         if (!config.hungMonitor) done.resolve({ exitCode: 0 });
+        if (config.lateMonitorCallback) queueMicrotask(() =>
+          report({ type: 'status', value: { status: 'ADMISSION_CLOSED' } }));
       } };
     },
+    async writeFault(onInvoke) { onInvoke(); faulted = true; return { exitCode: 0 }; },
+    async candidateProbe(path) {
+      now += 20_000_000n;
+      return { http_status: path === '/api/work' ? 500 : 200,
+        version: path === '/api/work' ? '2.0.0' : null, completed_monotonic_ns: String(now) };
+    },
+    async faultState() { return { present: faulted }; },
+    async verifyStableForFaultClear() { assert.equal(state, clear); },
+    async clearFault() { faulted = false; return { exitCode: 0 }; },
     async observe() {
+      if (config.pending === 'observer' && deployAt !== undefined) await config.release.promise;
+      if (deployAt === undefined) return success('1.0.0');
       if (config.observerFails) throw new Error('observer unavailable');
       trace.push(['probe', now]);
       const relative = now - deployAt;
@@ -169,8 +200,10 @@ async function fixture(t, config = {}) {
       return { cleared: true };
     }
   };
-  const input = { arm, trialId: 'trial', evidenceRoot, frozen };
-  const result = runFormalHealthyRelease(input, ops);
+  const input = config.input ?? { arm, trialId: 'trial', evidenceRoot, accountEvidence: config.accountEvidence,
+    frozen: config.accountEvidence ? { ...frozen, stableConfigSha256: digest('stable configuration') } : frozen };
+  const run = config.scenario === 'S2' ? runFormalFaultyCandidate : runFormalHealthyRelease;
+  const result = run(input, ops);
   let done = false;
   result.then(() => { done = true; }, () => { done = true; });
   for (let tick = 0; !done && tick < 400; tick++) {
@@ -181,6 +214,9 @@ async function fixture(t, config = {}) {
     assert.ok(next, 'Runner stalled without a scheduled operation');
     if (now < next.at) now = next.at;
     next.callback();
+    if (config.pending && now >= (config.pending === 'driver' ? base + 160n * second : start + 150n * second)) {
+      await config.release.promise;
+    }
   }
   assert.ok(done, 'Runner did not settle');
   const summary = await result;
@@ -484,4 +520,261 @@ test('monitor stop precedes a delayed observer finalization', async t => {
   assert.equal(stop.source_event_id, summary.trigger_admission_closure.id);
   assert.ok(BigInt(stop.host_monotonic_ns) < BigInt(summary.observer.end.host_monotonic_ns));
   assert.equal(summary.trigger_admission_closure.reason, 'driver_exit');
+});
+
+
+test('Driver replay consumes only the supplied verified artifact buffers', () => {
+  const paths = [];
+  const read = path => {
+    paths.push(path);
+    if (path === 'run/run.json') return Buffer.from('{"run_id":"run"}');
+    assert.equal(path, 'run/requests.csv');
+    return Buffer.from('run_id,seq,scheduled_ms,dispatched_ms,completed_ms,dispatch_delay_ms,latency_ms,outcome,http_status,error_code,miss_reason,version,warmup\n');
+  };
+  const workload = readWorkload('/unused-fixture-path', 'run', read);
+  assert.deepEqual(paths, ['run/run.json', 'run/requests.csv']);
+  assert.deepEqual(workload.run.value, { run_id: 'run' });
+  assert.deepEqual(workload.requests.value, []);
+});
+
+
+function sealFixture(result, deployment = null, postArm = { fixture: true }) {
+  const root = dirname(result.directory);
+  const linked = join(root, 'linked');
+  if (deployment) {
+    const path = join(linked, deployment);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'deployment.json'), JSON.stringify({ deployment_id: deployment }));
+    writeFileSync(join(path, 'previous-nginx.conf'), 'stable configuration');
+    writeFileSync(join(path, 'candidate-nginx.conf'), 'candidate configuration');
+  }
+  return { root, index: sealRunnerEvidence({ result, root, prefix: 'trial',
+    trial: { trialId: result.trialId, driverRunId: result.runId, scenario: result.scenario, arm: result.arm },
+    linked: deployment ? linked : undefined, postArm }) };
+}
+
+
+test('S1 producer evidence seals exact linked snapshots and refuses a missing Driver output', async t => {
+  const { summary } = await fixture(t, { arm: 'C', accountEvidence: true });
+  const { root, index } = sealFixture(summary, owner.deployment_id);
+  assert.equal(index.disposition, 'complete', JSON.stringify(index.producers));
+  assert.equal(index.linkedArtifacts.length, 3);
+  const relocated = await mkdtemp(join(tmpdir(), 'r02b-relocated-'));
+  t.after(() => rm(relocated, { recursive: true, force: true }));
+  cpSync(join(root, 'trial'), join(relocated, 'trial'), { recursive: true });
+  const bytes = verifyRunnerSeal(index, { collection: relocated }, 'trial');
+  assert.equal(bytes.get('collection:trial/controller-candidate-nginx.conf').toString(), 'candidate configuration');
+  writeFileSync(join(relocated, 'trial/controller-candidate-nginx.conf'), 'substitution');
+  assert.throws(() => verifyRunnerSeal(index, { collection: relocated }, 'trial'), /bytes differ/);
+
+  const missing = await fixture(t, { arm: 'C', accountEvidence: true });
+  await rm(join(missing.summary.directory, missing.summary.runId, 'requests.csv'));
+  const partial = sealFixture(missing.summary, owner.deployment_id).index;
+  assert.equal(partial.disposition, 'partial');
+  assert.ok(partial.missing.some(path => path.endsWith('/requests.csv')));
+});
+
+test('S1 producer evidence distinguishes worker pending and legitimate preflight absence', async t => {
+  const hung = await fixture(t, { accountEvidence: true, hungMonitor: true });
+  const { root, index: partial } = sealFixture(hung.summary);
+  assert.equal(partial.disposition, 'partial');
+  assert.ok(Object.entries(partial.producers).some(([id, state]) => id.startsWith('monitor_worker-') && state === 'pending'));
+  const eventCopy = partial.snapshotSources.find(({ source }) => source.path === 'trial/events.jsonl');
+  writeFileSync(join(root, eventCopy.source.path), 'late raw producer write');
+  assert.equal(digest(readFileSync(join(root, eventCopy.snapshot.path))), eventCopy.snapshot.sha256);
+  assert.throws(() => verifyRunnerSeal(partial, { collection: root }, 'trial'), /incomplete/);
+
+  const late = await fixture(t, { accountEvidence: true, lateMonitorCallback: true });
+  const lateIndex = sealFixture(late.summary).index;
+  assert.equal(lateIndex.disposition, 'partial');
+  assert.ok(Object.entries(lateIndex.producers).some(([id, state]) => id.startsWith('monitor_worker_ipc-') && state === 'uncertain'));
+
+  const preflight = await fixture(t, { accountEvidence: true, preflightFails: true });
+  const complete = sealFixture(preflight.summary).index;
+  assert.equal(complete.disposition, 'complete', JSON.stringify(complete.producers));
+  assert.equal(complete.producers.driver_child, 'not_started');
+  assert.ok(complete.absent.some(path => path.endsWith('/run.json')));
+});
+
+
+test('S1 producer evidence leaves Driver streams unconfirmed on signalled close', async t => {
+  const { summary } = await fixture(t, { arm: 'C', accountEvidence: true, unconfirmedDriver: true });
+  const { index } = sealFixture(summary);
+  assert.equal(index.disposition, 'partial');
+  assert.ok(Object.entries(index.producers).some(([id, state]) => id.startsWith('driver_child_streams-') && state === 'uncertain'));
+});
+
+test('S1 producer evidence binds terminal commitments and preserves holds after publication interruption', async t => {
+  for (const example of ['complete', 'epoch-drift', 'publication-failure', 'pending-driver',
+    'pending-observer', 'pending-publication-failure']) {
+    const parent = await mkdtemp(join(tmpdir(), 'r02b-seal-'));
+    t.after(() => rm(parent, { recursive: true, force: true }));
+    const candidate = join(parent, 'candidate');
+    const commitments = join(parent, 'store');
+    const gitRevision = 'a'.repeat(40);
+    const environment = { ...frozen, host: 'fixture', stableConfigSha256: digest('stable configuration'),
+      environmentFingerprint: '1'.repeat(64), composeConfigSha256: '2'.repeat(64),
+      composeConfigRef: 'fixture:compose', preflightRef: 'fixture:preflight', imageDigests: { app: 'sha256:' + '2'.repeat(64) } };
+    const pending = example.startsWith('pending-');
+    const failure = example.endsWith('publication-failure');
+    const scenario = example === 'pending-observer' ? 'S2' : 'S1';
+    const release = Promise.withResolvers();
+    let late;
+    let postCalls = 0;
+    const manifest = pending ? generateRehearsalManifest({ sessionId: 'r02b', gitRevision,
+      frozen: { ...environment, project: 'health-aware-workflow-comparison' }, arms: [{ scenario, arm: 'H' }] })
+      : generateCollectionManifest({ seed: '01', gitRevision, frozen: environment });
+    initializeCollection(candidate, manifest, { mode: 'fixture' });
+    const facts = { topology: 'offline' };
+    const approval = { mode: 'fixture', collection: 'r02b', environmentSha256: identity('approved-environment', facts),
+      manifestSha256: digest(readFileSync(join(candidate, 'manifest.json'))) };
+    const approvalId = identity('approval', approval);
+    mkdirSync(join(commitments, 'r02b', 'commitments'), { recursive: true });
+    publishOnce(commitments, 'r02b/approval.json', canonical(approval));
+    const store = openCommitments({ root: commitments, repository: process.cwd(), candidate,
+      collection: 'r02b', approvalId });
+    let head = store.retain({ approval: approvalId, collection: 'r02b', kind: 'genesis', sequence: 1,
+      predecessor: null, prefix: ledgerPrefix([], 0), count: 0, associated: null, producer: 'test',
+      retainedAt: '2026-11-28T00:00:00.000Z' }, [], null).id;
+    const placement = join(candidate, 'controller-evidence', owner.deployment_id);
+    mkdirSync(placement, { recursive: true });
+    writeFileSync(join(placement, 'deployment.json'), JSON.stringify({ deployment_id: owner.deployment_id }));
+    writeFileSync(join(placement, 'previous-nginx.conf'), 'stable configuration');
+    writeFileSync(join(placement, 'candidate-nginx.conf'), 'candidate configuration');
+    const options = {
+      verifyEnvironment: () => ({ gitRevision, frozen: manifest.frozen }),
+      fixtureRunners: { [scenario]: input => {
+        late = fixture(t, { input, scenario, release, pending: pending ?
+          (scenario === 'S2' ? 'observer' : 'driver') : undefined,
+        failure: input.arm === 'H' ? 'PROMOTION_FAILED' : undefined }).then(value => value.summary);
+        return late;
+      } },
+      fixtureProvenance: {
+        store, expectedHead: () => head, acceptHead: id => { head = id; },
+        observe: (trial, challenge) => ({ ...challenge, facts, trialId: trial.trialId,
+          driverRunId: trial.driverRunId, session: 'fixture', boot: 'fixture', clock: 'fixture',
+          epoch: deriveEnvironmentEpoch({ boot: 'fixture', facts }, { fixture: true }), earliest: '0', completed: '1' }),
+        finalSample: observation => ({ ...observation, at: '2', launchSafe: true }),
+        postObserve: before => {
+          postCalls++;
+          return { ...before, earliest: '3', completed: '4', epoch: example === 'epoch-drift' ? 'changed' : before.epoch };
+        }
+      }
+    };
+    const collection = openCollection(candidate, options);
+    const original = fs.fsyncSync;
+    let triggered = false;
+    if (failure) {
+      fs.fsyncSync = fd => {
+        const directory = fs.readlinkSync('/proc/self/fd/' + fd);
+        if (directory === candidate && readdirSync(candidate).some(name => name.startsWith('artifact-index-'))) {
+          triggered = true;
+          throw Object.assign(new Error('fixture uncertain directory synchronization'), { code: 'EIO' });
+        }
+        return original(fd);
+      };
+      syncBuiltinESMExports();
+    }
+    let event;
+    try { event = await collection.runNext(); }
+    finally {
+      if (failure) {
+        fs.fsyncSync = original;
+        syncBuiltinESMExports();
+      }
+    }
+    const records = readdirSync(join(candidate, 'ledger')).sort().map(file => readFileSync(join(candidate, 'ledger', file)));
+    const terminal = store.resolveHead(records, head).head.record;
+    assert.equal(terminal.kind, 'terminal');
+    assert.equal(terminal.associated, digest(records.at(-1)));
+    if (pending) {
+      const path = records.map(record => JSON.parse(record)).find(record => record.type === 'start').evidencePath;
+      assert.equal(event.type, 'interrupted', example + ': ' + JSON.stringify(event.outcome?.execution));
+      assert.equal(event.producerUnresolved, true);
+      assert.equal(event.outcome, undefined);
+      assert.equal(fs.existsSync(join(path, 'summary.json')), false);
+      assert.equal(postCalls, 0);
+      await assert.rejects(openCollection(candidate, options).runNext(), /interrupted_or_unresolved/);
+      assert.throws(() => collection.reconcile({ authorizedBy: 'test', reason: 'test', evidenceRef: 'test',
+        resetVerified: true, operationsSettled: true }), /Producer finalization is unresolved/);
+      if (!failure) {
+        assert.equal(event.sealDisposition, 'partial');
+        const index = JSON.parse(readFileSync(join(candidate, 'artifact-index-' + event.artifactIndexId + '.json')));
+        assert.equal(index.boundary.kind, scenario === 'S2' ? 'operation_settlement' : 'driver_hard_stop');
+        assert.ok(index.missing.some(name => name.endsWith('/summary.json')));
+        assert.ok(index.missing.some(name => name.endsWith('/classifier.json')));
+        assert.equal(index.missing.some(name => name.endsWith('/requests.csv')), scenario === 'S1');
+        const role = scenario === 'S2' ? 'external_probe-' : 'driver_child-';
+        assert.ok(Object.entries(index.producers).some(([id, status]) => id.startsWith(role) && status === 'pending'));
+        const observedEvents = index.snapshotSources.find(item => item.source.path.endsWith('/events.jsonl'));
+        const snapshot = readFileSync(join(candidate, observedEvents.snapshot.path));
+        assert.ok(snapshot.equals(readFileSync(join(path, 'events.jsonl'))));
+        assert.equal(digest(snapshot), observedEvents.source.sha256);
+        assert.equal(snapshot.length, observedEvents.snapshot.size);
+        release.resolve();
+        await late;
+        assert.ok(snapshot.equals(readFileSync(join(candidate, observedEvents.snapshot.path))));
+        assert.ok(!snapshot.equals(readFileSync(join(path, 'events.jsonl'))));
+      } else {
+        assert.equal(triggered, true);
+        assert.equal(event.artifactIndexId, undefined);
+        assert.ok(readdirSync(candidate).some(name => name.startsWith('.pending-')));
+        release.resolve();
+        await late;
+      }
+      assert.equal(postCalls, 0);
+      assert.equal(readdirSync(join(candidate, 'ledger')).length, records.length);
+      assert.ok(readFileSync(join(candidate, 'ledger/000003.json')).equals(records.at(-1)));
+      await assert.rejects(openCollection(candidate, options).runNext(), /interrupted_or_unresolved/);
+    } else if (failure) {
+      assert.equal(triggered, true);
+      assert.equal(event.type, 'interrupted');
+      assert.ok(readdirSync(candidate).some(name => name.startsWith('.pending-')));
+      await assert.rejects(openCollection(candidate, options).runNext(), /interrupted_or_unresolved/);
+    } else {
+      assert.equal(event.sealDisposition, example === 'complete' ? 'complete' : 'partial');
+      const index = JSON.parse(readFileSync(join(candidate, 'artifact-index-' + event.artifactIndexId + '.json')));
+      assert.equal(index.disposition, event.sealDisposition);
+      if (example === 'epoch-drift') {
+        assert.equal(index.producers.post_arm_observer, 'uncertain');
+        await assert.rejects(openCollection(candidate, options).runNext(), /reset_blocked/);
+      }
+    }
+  }
+});
+
+
+test('approved runner branch S1 verifies owned deployment and monitor recovery', async t => {
+  const { result, outcomes } = await replayRunnerBranch(t, { scenario: 'S1', arms: ['H', 'C'], owner: owner.deployment_id, exerciseMode: 'formal',
+    invoke: async input => (await fixture(t, { input, approved: true, regression: input.arm === 'H' })).summary });
+  assert.ok(outcomes.every(outcome => outcome.sealDisposition === 'complete'));
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  const started = report.audit.trials;
+  assert.equal(started.length, 2);
+  assert.ok(started.every(trial => trial.provenance === 'verified_complete' &&
+    trial.classifierReplay === 'matched' && trial.issues.length === 0), result.stdout);
+  assert.ok(report.pairs[0].acceptedAttemptId, result.stdout);
+  assert.equal(report.scenarios[0].acceptedPairs, 1);
+  assert.equal(report.provenance.mode, 'synthetic_fixture');
+});
+
+test('approved runner branch S1 rejects substituted monitor timing ownership in sealed bytes', async t => {
+  const { result, outcomes } = await replayRunnerBranch(t, {
+    scenario: 'S1', arms: ['H'], owner: owner.deployment_id,
+    invoke: async input => {
+      const { summary } = await fixture(t, { input, approved: true, regression: true });
+      const path = join(summary.directory, 'events.jsonl');
+      const events = readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+      const timings = events.filter(event => event.event === 'monitor_decision_timing' &&
+        event.marker?.event === 'locked_degradation_confirmed');
+      assert.ok(timings.length > 0);
+      for (const event of timings) event.marker.deployment_id = 'substituted';
+      writeFileSync(path, events.map(event => JSON.stringify(event)).join('\n') + '\n');
+      return summary;
+    }
+  });
+  assert.equal(outcomes[0].sealDisposition, 'complete');
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /s1_monitor_timing_source_required/);
 });

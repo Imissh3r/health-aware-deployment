@@ -5,7 +5,9 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { collectionEvidenceDirectory } from './formal-collection.mjs';
-import { auditWorkflowCollection, inside } from './workflow-evidence-audit.mjs';
+import { auditApprovedWorkflowCollection, auditCommittedFixture, auditWorkflowCollection, inside } from './workflow-evidence-audit.mjs';
+
+const verifiedReports = new WeakSet();
 
 const version = '1.1.0';
 const metrics = ['failure_detection_time', 'recovery_time', 'observed_downtime',
@@ -18,6 +20,11 @@ const limitations = [
   'WP4 does not bind the full artifact set, executable bytes or per-arm observed environment to independent digests.',
   'Frozen V1 and historical pilot evidence are outside this analysis.'
 ];
+const researcherAssurance = 'Separately retained researcher-controlled commitments support procedural consistency and evidence-integrity verification. They do not constitute independent witnessing or protection against deliberate replacement of all researcher-controlled copies.';
+
+const qualificationScope = context => context?.mode === 'qualification' ||
+  (context?.mode === 'fixture' && context.exerciseMode === 'qualification');
+
 const observed = (value, unit, extra = {}) => ({ status: 'observed', value, unit, ...extra });
 const state = (status, reason, extra = {}) => ({ status, reason, ...extra });
 const na = reason => state('not_applicable', reason);
@@ -278,9 +285,12 @@ function numericBounds(metric) {
   return null;
 }
 
-function aggregate(pairs, scenario) {
+function aggregate(pairs, scenario, eligibleAttempt) {
   const selected = pairs.filter(pair => pair.scenario === scenario);
-  const accepted = selected.filter(pair => pair.acceptedAttemptId);
+  const accepted = selected.filter(pair => {
+    const attempt = pair.attempts.at(-1);
+    return pair.acceptedAttemptId === attempt.attemptId && eligibleAttempt(attempt);
+  });
   const acceptedArms = accepted.flatMap(pair => pair.attempts.at(-1).arms);
   const allArms = selected.flatMap(pair => pair.attempts.flatMap(attempt => attempt.arms));
   const eligible = acceptedArms.filter(arm => arm.supporting?.stage === 'FAULT_ACKNOWLEDGED' &&
@@ -347,19 +357,45 @@ function aggregate(pairs, scenario) {
   };
 }
 
-export function analyzeWorkflowCollection(directory) {
-  const input = auditWorkflowCollection(directory);
+export function analyzeWorkflowCollection(directory, { committedFixture } = {}) {
+  return renderAnalysis(committedFixture ? auditCommittedFixture(directory, committedFixture) : auditWorkflowCollection(directory));
+}
+
+export async function analyzeApprovedWorkflowCollection(directory, approval) {
+  const report = renderAnalysis(await auditApprovedWorkflowCollection(directory, approval));
+  function freeze(value) {
+    if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
+    for (const item of Object.values(value)) freeze(item);
+    return Object.freeze(value);
+  }
+  verifiedReports.add(report);
+  return freeze(report);
+}
+
+function renderAnalysis(input) {
   const { manifest, mode } = input.wrapper ?? {};
+  const context = input.verifiedContext;
+  const eligibleAttempt = attempt => {
+    if (!context) return mode === 'fixture';
+    if (context.mode !== 'formal' && !(context.mode === 'fixture' && context.exerciseMode === 'formal')) return false;
+    if (attempt.arms.length !== 2 || attempt.arms[0].arm === attempt.arms[1].arm) return false;
+    const [first, second] = attempt.arms.map(arm => input.trialEvidence.get(arm.trialId));
+    return first?.provenance === 'verified_complete' && second?.provenance === 'verified_complete' &&
+      typeof first.epoch === 'string' && first.epoch === second.epoch;
+  };
   const blocked = !input.ledger || input.issues.some(bad) || input.artifacts.some(bad);
   const describeTrial = ({ start, terminal, ...trial }, accepted) => {
     const evidence = input.trialEvidence.get(trial.trialId);
-    const trusted = evidence?.summary && evidence.result && evidence.clockVerified &&
+    const trusted = (!context || evidence?.provenance === 'verified_complete') &&
+      evidence?.summary && evidence.result && evidence.clockVerified &&
       !evidence.earlyCleanup && !evidence.issues.some(bad) && !evidence.artifacts.some(bad);
     return { ...trial, started: Boolean(start), validity: terminal?.outcome.validity
       ? { status: terminal.outcome.validity.status, issues: terminal.outcome.validity.issues.filter(issue =>
         typeof issue === 'string' && /^[a-z_]+$/.test(issue)) } : null,
     evidenceRef: start ? join(collectionEvidenceDirectory(mode), trial.trialId) : null,
     accepted,
+    ...(context && { provenance: evidence?.provenance ?? 'unverified',
+      scientificEligibility: accepted ? context.mode === 'formal' ? 'formal' : 'synthetic_only' : 'excluded' }),
     ...(mode === 'rehearsal' && { provenance: 'rehearsal', safety: terminal ? {
       nextArmAllowed: terminal.outcome.nextArmAllowed,
       cleanup: terminal.outcome.cleanup?.status ?? null, reset: terminal.outcome.reset?.status ?? null
@@ -373,12 +409,12 @@ export function analyzeWorkflowCollection(directory) {
     const latest = pair.attempts.at(-1);
     const reviewed = latest.disposition === 'retained_for_review';
     const usable = latest.arms.every(arm => trialUsable(arm, input.trialEvidence.get(arm.trialId), reviewed));
-    const acceptedAttemptId = !blocked && usable ? latest.attemptId : null;
+    const acceptedAttemptId = !blocked && usable && eligibleAttempt(latest) ? latest.attemptId : null;
     const selectionReason = blocked ? 'collection_integrity_blocked'
       : acceptedAttemptId ? reviewed ? 'retained_with_metric_scoped_review' : 'current_valid_round'
         : latest.arms.some(arm => arm.status !== 'completed') ? 'incomplete_round'
           : latest.arms.some(arm => arm.terminal.outcome.validity.status === 'invalid') ? 'technical_invalidity'
-            : 'evidence_or_validity_unresolved';
+            : mode === 'formal' ? 'formal_provenance_required' : 'evidence_or_validity_unresolved';
     return { ...pair, acceptedAttemptId, selectionReason, attempts: pair.attempts.map(attempt => ({
       ...attempt,
       arms: attempt.arms.map(trial => describeTrial(trial, attempt.attemptId === acceptedAttemptId))
@@ -386,12 +422,14 @@ export function analyzeWorkflowCollection(directory) {
   });
   const audit = {
     status: blocked ? 'blocked' : [...input.trialEvidence.values()].some(evidence =>
-      evidence.issues.some(bad) || evidence.artifacts.some(bad)) ? 'trial_integrity_issues' : 'provenance_unverifiable',
+      evidence.issues.some(bad) || evidence.artifacts.some(bad)) ? 'trial_integrity_issues'
+      : context ? 'approved_evidence_replay' : 'provenance_unverifiable',
     ...(mode === 'rehearsal' && { mode, sessionId: manifest.sessionId }),
     collectionArtifacts: input.artifacts, issues: input.issues,
     trials: [...input.trialEvidence].map(([trialId, evidence]) =>
       ({ trialId, artifacts: evidence.artifacts, issues: evidence.issues, clockVerified: evidence.clockVerified ?? false,
-        classifierReplay: evidence.result ? 'matched' : evidence.driverNotProduced ? 'not_run_pre_driver' : 'unverified' })),
+        classifierReplay: evidence.result ? 'matched' : evidence.driverNotProduced ? 'not_run_pre_driver' : 'unverified',
+        ...(context && { provenance: evidence.provenance, ...(evidence.partial && { partialSeal: evidence.partial }) }) })),
     collectionState: input.ledger?.status ?? 'unavailable',
     operatorAnnotations: (input.ledger?.events ?? []).filter(event =>
       ['pair_decision', 'reconcile', 'preflight_blocked', 'interrupted'].includes(event.type)).map(event =>
@@ -406,7 +444,7 @@ export function analyzeWorkflowCollection(directory) {
   const provenance = {
     analysisSourceSha256,
     schemaVersion: 1, toolVersion: version, protocolRevision: manifest?.protocolRevision ?? null,
-    mode: mode === 'rehearsal' ? 'rehearsal' : mode === 'fixture' ? 'synthetic_fixture' : mode === 'formal' ? 'formal_collection_input' : 'unverified_input',
+    mode: mode === 'rehearsal' ? 'rehearsal' : mode === 'fixture' ? 'synthetic_fixture' : mode === 'formal' ? 'formal_collection_input' : mode === 'qualification' ? 'qualification' : 'unverified_input',
     ...(mode === 'rehearsal' && { sessionId: manifest.sessionId }),
     scheduleId: manifest?.scheduleId ?? null, manifestHash: input.ledger?.manifestHash ?? null,
     collectionGitRevision: manifest?.gitRevision ?? null, seed: manifest?.seed ?? null,
@@ -414,14 +452,20 @@ export function analyzeWorkflowCollection(directory) {
     environment: manifest?.frozen ? { fingerprint: manifest.frozen.environmentFingerprint,
       composeConfigSha256: manifest.frozen.composeConfigSha256, stableConfigSha256: manifest.frozen.stableConfigSha256,
       imageDigests: manifest.frozen.imageDigests } : null,
-    selectionRule: mode === 'rehearsal' ? 'Individual rehearsal arms only. Excluded from formal paired analysis.' : 'Current WP4 round only. Original and superseded evidence remains in the inventory. Unresolved review excludes the pair.',
+    selectionRule: qualificationScope(context)
+      ? 'Individual-arm qualification metrics only. Excluded from formal statistical contribution.'
+      : mode === 'rehearsal' ? 'Individual rehearsal arms only. Excluded from formal paired analysis.' : 'Current WP4 round only. Original and superseded evidence remains in the inventory. Unresolved review excludes the pair.',
     pairedDifference: mode === 'rehearsal' ? null : 'C minus H',
     quantileMethod: mode === 'rehearsal' ? null : 'Linear interpolation at (n - 1) * p',
-    provenanceStatus: audit.status, limitations
+    provenanceStatus: audit.status,
+    ...(context && { verification: context, certification: context.mode === 'formal' && context.final &&
+      context.coverage?.coverage === 'complete' && pairs.length > 0 && pairs.every(pair => pair.acceptedAttemptId) &&
+      audit.status === 'approved_evidence_replay' ? 'final_formal' : context.final ? 'verified_closed_not_certified' : 'interim' }),
+    limitations: context ? [...limitations.slice(0, 4), researcherAssurance, limitations.at(-1)] : limitations
   };
   return { root: input.root, provenance, audit, pairs,
-    ...(mode === 'rehearsal' && { rehearsalArms: input.rehearsalArms.map(trial => describeTrial(trial, false)) }),
-    scenarios: mode === 'rehearsal' ? [] : ['S1', 'S2', 'S3'].map(scenario => aggregate(pairs, scenario)) };
+    ...((mode === 'rehearsal' || qualificationScope(context)) && { rehearsalArms: input.rehearsalArms.map(trial => describeTrial(trial, false)) }),
+    scenarios: mode === 'rehearsal' ? [] : ['S1', 'S2', 'S3'].map(scenario => aggregate(pairs, scenario, eligibleAttempt)) };
 }
 
 function markdown(report) {
@@ -434,14 +478,38 @@ function markdown(report) {
       '| --- | --- | --- | --- | --- | --- | --- |',
       ...report.rehearsalArms.map(arm => `| ${arm.trialId} | ${arm.scenario} | ${arm.arm} | ${arm.status} | ${arm.recordedOutcome ?? '—'} | ${arm.safety?.cleanup ?? '—'} | ${arm.safety?.reset ?? '—'} |`), ''].join('\n');
   }
-  const lines = ['# Workflow comparison evidence report', '',
-    provenance.mode === 'synthetic_fixture' ? '**Synthetic fixture. These values are test results.**'
-      : '**Offline descriptive report. Full collection provenance remains unverified.**', '',
+  const verification = provenance.verification;
+  const scope = provenance.mode === 'synthetic_fixture'
+    ? '**Synthetic fixture. These values are test results.**'
+    : verification?.mode === 'qualification'
+      ? '**Verified qualification. Individual arms are excluded from formal statistics.**'
+      : verification?.mode === 'formal'
+        ? ({
+          interim: '**Verified formal prefix. Final certification has not been established.**',
+          verified_closed_not_certified: '**Verified closed formal scope. Final formal certification was not established.**',
+          final_formal: '**Verified final formal certification.**'
+        })[provenance.certification]
+        : '**Offline descriptive report. Full collection provenance remains unverified.**';
+  const lines = ['# Workflow comparison evidence report', '', scope, '',
     'Integrity state — ' + audit.status, 'Collection state — ' + audit.collectionState,
     'Schedule — ' + (provenance.scheduleId ?? 'unavailable'), '',
-    'Paired differences are C minus H. Positive differences indicate a larger measured value under C.',
+    ...(verification ? [
+      'Verified commitment head — ' + verification.commitmentHead,
+      'Certification — ' + provenance.certification,
+      'Expected closure — ' + (verification.final ? 'verified at the commitment head' : 'not verified'),
+      ...(verification.coverage ? [
+        'Closure coverage — ' + verification.coverage.coverage,
+        'Completed assignments — ' + verification.coverage.completedAssignments,
+        'Shortfalls — ' + (verification.coverage.shortfalls?.join(', ') || 'none')
+      ] : []), ''
+    ] : [])];
+  if (qualificationScope(verification)) {
+    return [...lines, 'Individual-arm metrics are retained in qualification-arms.json. These arms are excluded from formal statistics.',
+      '', '## Limitations', '', ...provenance.limitations.map(item => '- ' + item), ''].join('\n');
+  }
+  lines.push('Paired differences are C minus H. Positive differences indicate a larger measured value under C.',
     'The JSON tables retain clock-bounded differences, censored episodes, unpaired arm distributions and categorical outcomes.',
-    'Quartiles use linear interpolation at (n − 1) × p. See the JSON tables for individual paired values and evidence references.', ''];
+    'Quartiles use linear interpolation at (n − 1) × p. See the JSON tables for individual paired values and evidence references.', '');
   for (const scenario of scenarios) {
     lines.push('## ' + scenario.scenario, '',
       `Accepted ${scenario.acceptedPairs} of ${scenario.plannedPairs} planned pairs. ${scenario.attemptedArms} arms started across ${scenario.replacements} replacement rounds and the original plan.`, '',
@@ -460,10 +528,12 @@ function markdown(report) {
       lines.push(`S3 assigned-arm denominator ${flow.allAssigned}. Fault-acknowledged, adequately observed arms in accepted rounds ${flow.eligible}. In-window recovery ${flow.recoveredInWindow}. Supplementary late recovery observed ${flow.lateObserved}.`, '');
     }
   }
-  return [...lines, '## Limitations', '', ...limitations.map(item => '- ' + item), ''].join('\n');
+  return [...lines, '## Limitations', '', ...provenance.limitations.map(item => '- ' + item), ''].join('\n');
 }
 
 export function writeWorkflowReports(report, directory, { analysisGitRevision, analysisTimestamp } = {}) {
+  if ((report.provenance.verification || report.provenance.certification) &&
+      !verifiedReports.has(report)) throw new Error('Certification requires the authenticated analysis report');
   const target = join(realpathSync(dirname(resolve(directory))), basename(resolve(directory)));
   if (inside(report.root, target)) throw new Error('Output directory must be outside the collection root');
   if (!/^[a-f0-9]{40}$/.test(analysisGitRevision ?? '') ||
@@ -476,7 +546,9 @@ export function writeWorkflowReports(report, directory, { analysisGitRevision, a
     'integrity.json': report.audit,
     ...(report.provenance.mode === 'rehearsal'
       ? { 'rehearsal-arms.json': { mode: 'rehearsal', arms: report.rehearsalArms } }
-      : { 'inventory.json': report.pairs, 'matched-pairs.json': report.scenarios }),
+      : qualificationScope(report.provenance.verification)
+        ? { 'qualification-arms.json': { mode: report.provenance.mode, formalStatisticalContribution: false, arms: report.rehearsalArms } }
+        : { 'inventory.json': report.pairs, 'matched-pairs.json': report.scenarios }),
     'provenance.json': { ...report.provenance, analysisGitRevision, analysisTimestamp }
   };
   for (const [name, value] of Object.entries(artifacts)) write(name, JSON.stringify(value, null, 2) + '\n');
@@ -485,13 +557,15 @@ export function writeWorkflowReports(report, directory, { analysisGitRevision, a
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const { positionals, values } = parseArgs({ allowPositionals: true, options: { out: { type: 'string' } } });
+    const { positionals, values } = parseArgs({ allowPositionals: true, options: { out: { type: 'string' }, approval: { type: 'string' } } });
     const [command, directory] = positionals;
     if (positionals.length !== 2 || !['audit', 'inspect', 'report'].includes(command) ||
         Boolean(values.out) !== (command === 'report')) {
-      throw new Error('Usage: analyze-workflow-collection.mjs audit|inspect <collection> or report <collection> --out <new-directory>');
+      throw new Error('Usage: analyze-workflow-collection.mjs audit|inspect <collection> or report <collection> --out <new-directory> [--approval <separate-replay-input.json>]');
     }
-    const report = analyzeWorkflowCollection(directory);
+    const report = values.approval
+      ? await analyzeApprovedWorkflowCollection(directory, JSON.parse(readFileSync(values.approval, 'utf8')))
+      : analyzeWorkflowCollection(directory);
     if (command === 'audit') console.log(JSON.stringify(report.audit, null, 2));
     if (command === 'inspect') console.log(JSON.stringify({ provenance: report.provenance, inventory: report.rehearsalArms ?? report.pairs }, null, 2));
     if (command === 'report') {

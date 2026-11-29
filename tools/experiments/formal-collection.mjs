@@ -8,6 +8,10 @@ import { hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
+import { canonical, digest, identity, parseRecord, publishOnce, readVerified } from './provenance-records.mjs';
+import { proposeTransition, retainTransition } from './provenance-receipts.mjs';
+import { AdmissionAcknowledgementLost, blockedObservation, checkFreshness, createDispatchPermit, dispatchGate, validateBlockedObservation, validateObservationScope, verifyEnvironmentEpoch } from './provenance-admission.mjs';
+import { createProducerHandoff, fixtureArtifactIndex, hasRunnerEvidence, indexIdentity, postArmEvidence, runnerEvidenceQuiescent, sealPendingRunnerEvidence, sealRunnerEvidence } from './provenance-seal.mjs';
 import { runFormalHealthyRelease } from './run-formal-healthy-release.mjs';
 import { runFormalFaultyCandidate } from './run-formal-faulty-candidate.mjs';
 import { runFormalPostRolloutDegradation } from './run-formal-post-rollout-degradation.mjs';
@@ -115,7 +119,7 @@ export function generateRehearsalManifest({ sessionId, gitRevision, frozen, arms
 }
 
 export function validateCollectionPlan(mode, manifest) {
-  if (mode === 'rehearsal') {
+  if (mode === 'rehearsal' || mode === 'qualification' || (mode === 'fixture' && manifest.purpose === 'rehearsal')) {
     requireCondition(isDeepStrictEqual(manifest, generateRehearsalManifest(manifest)), 'Invalid rehearsal manifest or trial IDs');
   } else {
     requireCondition(['formal', 'fixture'].includes(mode), 'Unknown collection mode');
@@ -124,7 +128,7 @@ export function validateCollectionPlan(mode, manifest) {
 }
 
 export function collectionEvidenceDirectory(mode) {
-  return { formal: 'trial-evidence', fixture: 'fixture-evidence', rehearsal: 'rehearsal-evidence' }[mode];
+  return { formal: 'trial-evidence', fixture: 'fixture-evidence', qualification: 'qualification-evidence', rehearsal: 'rehearsal-evidence' }[mode];
 }
 
 function sync(path) {
@@ -189,6 +193,7 @@ function processAlive(pid) {
 
 function inspectState(state) {
   const trial = state.round?.arms[state.results.length] ?? null;
+  if (state.closed) return { status: 'collection_closed' };
   if (state.block) return { status: state.block.status, trial: state.block.trial, reason: state.block.reason };
   if (!state.round) return { status: 'collection_complete' };
   if (trial) return { status: 'planned', trial };
@@ -198,6 +203,9 @@ function inspectState(state) {
 }
 
 function advance(state, manifest) {
+  if (!state.results.every(result => result.outcome?.validity.status === 'valid')) {
+    state.shortfalls.push(manifest.pairs[state.pairIndex].pairId);
+  } else state.coveredAssignments += state.results.length;
   state.round = manifest.pairs[++state.pairIndex]?.original ?? null;
   state.results = [];
 }
@@ -205,7 +213,23 @@ function advance(state, manifest) {
 function transition(state, event, manifest, evidenceRoot) {
   const current = inspectState(state);
   const trial = state.round?.arms[state.results.length];
+  requireCondition(!state.closed, 'Collection ledger is closed');
   switch (event.type) {
+    case 'dispatch_intent':
+      requireCondition(state.block?.start && !state.block.dispatch && !state.block.error &&
+        event.trialId === state.block.start.trial.trialId &&
+        event.startedAt === state.block.start.sequence && matches(hexDigest, event.admissionId),
+      'Conflicting dispatch intent');
+      state.block.dispatch = event;
+      break;
+    case 'final_closure':
+      requireCondition(current.status === 'collection_complete' &&
+        event.coverage === (state.shortfalls.length ? 'shortfall' : 'complete') &&
+        isDeepStrictEqual(event.shortfalls ?? [], state.shortfalls) &&
+        event.completedAssignments === (state.rehearsal ? state.completedAssignments : state.coveredAssignments),
+      'Final closure does not bind completed collection coverage');
+      state.closed = true;
+      break;
     case 'start':
     case 'preflight_blocked':
       requireCondition(current.status === 'planned' && isDeepStrictEqual(event.trial, trial) &&
@@ -216,7 +240,10 @@ function transition(state, event, manifest, evidenceRoot) {
           reason: 'Durable start exists without a terminal outcome' };
       } else {
         requireCondition(present(event.reason), 'Missing preflight blocking reason');
-        state.block = { status: 'preflight_blocked', trial, reason: event.reason };
+        if (event.observationAttempt || event.blockedObservation) {
+          validateBlockedObservation(event, trial, event.observationAttempt?.observerDigest);
+        }
+        state.block = { status: 'preflight_blocked', trial, reason: event.reason, observerUnresolved: event.observerUnresolved === true };
       }
       break;
     case 'outcome':
@@ -224,18 +251,31 @@ function transition(state, event, manifest, evidenceRoot) {
         state.block.start.sequence === event.startedAt && !state.block.error &&
         event.outcomeRef === join(state.block.start.evidencePath, 'summary.json'), 'Conflicting outcome record');
       checkOutcome(event.outcome, trial, state.block.start.evidencePath);
+      requireCondition(!state.block.start.observationId || state.block.dispatch,
+        'Provenance outcome requires durable dispatch intent');
       state.results.push(event);
-      state.block = safeOutcome(event.outcome) ? null : { status: 'reset_blocked', trial,
-        reason: 'Runner did not establish safe cleanup and verified reset' };
+      state.completedAssignments++;
+      requireCondition(event.sealDisposition === undefined ||
+        (['complete', 'partial'].includes(event.sealDisposition) && matches(hexDigest, event.artifactIndexId)),
+      'Invalid terminal seal disposition');
+      state.block = safeOutcome(event.outcome) && event.sealDisposition !== 'partial' ? null : { status: 'reset_blocked', trial,
+        producerUnresolved: event.sealDisposition === 'partial',
+        reason: event.sealDisposition === 'partial' ? 'Producer or artifact finalization remains unresolved'
+          : 'Runner did not establish safe cleanup and verified reset' };
       break;
     case 'interrupted':
       requireCondition(state.block?.start?.trial.trialId === event.trialId && !state.block.error &&
         present(event.reason), 'Conflicting interruption record');
+      requireCondition(event.sealDisposition === undefined || (event.sealDisposition === 'partial' &&
+        event.producerUnresolved === true && matches(hexDigest, event.artifactIndexId)), 'Invalid interrupted seal disposition');
       state.block.reason = event.reason;
       state.block.error = true;
+      state.block.producerUnresolved = event.producerUnresolved === true;
       break;
     case 'reconcile':
       review(event);
+      requireCondition(!state.block?.observerUnresolved, 'Observer termination is unresolved');
+      requireCondition(!state.block?.producerUnresolved, 'Producer finalization is unresolved');
       requireCondition(state.block?.trial.trialId === event.trialId && event.resetVerified === true &&
         event.operationsSettled === true, 'Reconciliation must attest settled operations and verified reset');
       if (state.block.start) {
@@ -287,29 +327,90 @@ function transition(state, event, manifest, evidenceRoot) {
   if (inspectState(state).status === 'pair_complete') advance(state, manifest);
 }
 
-export function openCollection(directory, { expectedMode, verifyEnvironment, fixtureRunners, now = () => new Date() } = {}) {
+export function openCollection(directory, options = {}) {
+  requireCondition(!options.executionContext, 'Invalid verified execution context');
+  return openCollectionInternal(directory, options);
+}
+
+export async function openVerifiedCollection(directory, executionContext) {
+  const { verifiedExecutionScope } = await import('./verified-collection-bootstrap.mjs');
+  const authority = verifiedExecutionScope(executionContext);
+  requireCondition(authority, 'Invalid verified execution context');
+  let head = authority.expectedHead;
+  const substitute = authority.substitute;
+  const fixture = substitute && {
+    fixtureRunners: substitute.runners, verifyEnvironment: substitute.verifyEnvironment,
+    fixtureProvenance: { store: authority.store, expectedHead: () => head, acceptHead: id => { head = id; },
+      observe: substitute.observe, finalSample: substitute.finalSample, acknowledge: substitute.acknowledge,
+      postObserve: substitute.postObserve }
+  };
+  return openCollectionInternal(directory, { ...fixture, expectedMode: authority.mode }, authority);
+}
+
+function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fixtureRunners,
+  now = () => new Date(), verifiedLedger, fixtureProvenance }, authority) {
   const root = realpathSync(directory);
-  const { mode, manifest } = read(join(root, 'manifest.json'));
+  const approvedManifest = authority && readVerified(root, 'manifest.json');
+  const { mode, manifest } = approvedManifest ? JSON.parse(approvedManifest)
+    : verifiedLedger ? JSON.parse(verifiedLedger.manifest) : read(join(root, 'manifest.json'));
   validateCollectionPlan(mode, manifest);
   requireCondition(expectedMode === undefined || expectedMode === mode, 'Collection mode differs from the expected mode');
   requireCondition(!fixtureRunners || mode === 'fixture', 'Invalid collection mode');
   const manifestHash = sha256(json({ mode, manifest }));
+  requireCondition(!fixtureProvenance || (mode === 'fixture' && !verifiedLedger),
+    'Fixture provenance cannot authorize production');
   const ledger = join(root, 'ledger');
-  const rehearsal = mode === 'rehearsal';
-  const evidenceRoot = join(root, collectionEvidenceDirectory(mode));
+  const rawLedger = () => readdirSync(ledger).sort().map((file, index) => {
+    requireCondition(file === eventFile(index + 1), 'Uncertain ledger publication');
+    return readVerified(ledger, file);
+  });
+  const rehearsal = manifest.purpose === 'rehearsal';
+  const verifiedMode = mode === 'formal' || mode === 'qualification';
+  requireCondition(!authority || (authority.root === root && authority.mode === mode && !verifiedLedger &&
+    authority.manifestSha256 === digest(approvedManifest)), 'Invalid verified execution context');
+  function checkAuthority(snapshot) {
+    if (!authority) return;
+    const retained = authority.store.resolveHead(snapshot.bytes, fixtureProvenance?.expectedHead() ?? authority.expectedHead);
+    requireCondition(!retained.unacknowledged, 'Unacknowledged production ledger prefix');
+    if (authority.exerciseMode || verifiedMode) {
+      const attempts = new Set();
+      const challenges = new Set();
+      for (const event of snapshot.events) {
+        if (['pair_decision', 'reconcile'].includes(event.type)) {
+          requireCondition(event.reviewSha256 === reviewDigest(event, snapshot), 'Committed review evidence differs');
+        } else if (event.type === 'preflight_blocked') {
+          validateBlockedObservation(event, event.trial, authority.observerDigest);
+          const { attemptId, challenge } = event.blockedObservation;
+          requireCondition(!attempts.has(attemptId) && !challenges.has(challenge), 'Blocked observation was reused');
+          attempts.add(attemptId);
+          challenges.add(challenge);
+        }
+      }
+    }
+    const assigned = (manifest.arms ?? manifest.pairs.flatMap(pair => pair.original.arms)).map(arm => arm.trialId);
+    requireCondition(isDeepStrictEqual(assigned, authority.assignments), 'Approved assignment scope differs');
+    const next = inspectState(snapshot.state);
+    if (next.status === 'planned') {
+      const trial = snapshot.state.round?.arms[snapshot.state.results.length];
+      requireCondition(trial?.trialId === next.trial.trialId, 'Unexpected pending assignment');
+    }
+  }
+  const evidenceRoot = join(authority?.logicalRoot ?? verifiedLedger?.logicalRoot ?? root, collectionEvidenceDirectory(mode));
   const load = () => {
+    const bytes = verifiedLedger?.records ?? (authority && rawLedger());
     const state = { pairIndex: 0, rehearsal, round: rehearsal ? { arms: manifest.arms } : manifest.pairs[0].original,
-      results: [], block: null };
-    const files = readdirSync(ledger).filter(file => !file.startsWith('.pending-')).sort();
+      results: [], block: null, completedAssignments: 0, coveredAssignments: 0, shortfalls: [] };
+    const files = bytes ? bytes.map((_, i) => eventFile(i + 1))
+      : readdirSync(ledger).filter(file => !file.startsWith('.pending-')).sort();
     const events = files.map((file, index) => {
       requireCondition(file === eventFile(index + 1), 'Missing, duplicate or unexpected collection ledger record');
-      const event = read(join(ledger, file));
+      const event = bytes ? JSON.parse(bytes[index]) : read(join(ledger, file));
       requireCondition(event.sequence === index + 1 && event.manifestHash === manifestHash &&
         event.mode === mode && present(event.recordedAt), 'Conflicting collection ledger metadata');
       transition(state, event, manifest, evidenceRoot);
       return event;
     });
-    return { state, events };
+    return { state, events, bytes };
   };
   const append = ({ state, events }, payload) => {
     const event = { ...payload, sequence: events.length + 1, manifestHash, mode, recordedAt: now().toISOString() };
@@ -318,9 +419,91 @@ export function openCollection(directory, { expectedMode, verifyEnvironment, fix
     return event;
   };
 
+  function reviewDigest(event, snapshot) {
+    requireCondition(authority.reviewers.includes(event.authorizedBy) &&
+      /^review-[a-f0-9]{64}\.json$/.test(event.evidenceRef), 'Approved reviewer and review record are required');
+    const bytes = readVerified(root, event.evidenceRef);
+    const proof = parseRecord(bytes);
+    const fields = ['schema', 'type', 'subject', 'authorizedBy', 'reason'];
+    if (event.type === 'reconcile') fields.push('sourceSha256', 'observationSha256');
+    else {
+      fields.push('decision', 'sourceSha256s');
+      if (event.decision === 'replace') fields.push('invalidTrialId', 'technicalReason', 'observedValidity', 'observedIssues');
+    }
+    requireCondition(proof && Object.keys(proof).sort().join(',') === fields.sort().join(',') &&
+      event.evidenceRef === 'review-' + digest(bytes) + '.json' &&
+      proof.schema === 'operational-review/v1' && proof.type === event.type &&
+      proof.subject === (event.trialId ?? event.attemptId) && proof.authorizedBy === event.authorizedBy &&
+      proof.reason === event.reason, 'Review evidence does not substantiate the requested transition');
+    const prior = snapshot.events.slice(0, event.sequence ? event.sequence - 1 : snapshot.events.length);
+    const committedBytes = snapshot.bytes ?? rawLedger();
+    if (event.type === 'reconcile') {
+      const hold = prior.findLast(record => ['preflight_blocked', 'outcome', 'interrupted'].includes(record.type) &&
+        (record.trialId ?? record.trial?.trialId) === event.trialId);
+      requireCondition(hold && proof.sourceSha256 === digest(committedBytes[hold.sequence - 1]) &&
+        matches(hexDigest, proof.observationSha256), 'Reconciliation does not bind the original committed hold');
+      const observationBytes = readVerified(root, 'reset-observation-' + proof.observationSha256 + '.json');
+      const observation = parseRecord(observationBytes);
+      requireCondition(observation && Object.keys(observation).sort().join(',') ===
+        'environmentSha256,observer,observerState,operations,ownership,routing,schema,sourceSha256,trialId' &&
+        digest(observationBytes) === proof.observationSha256 &&
+        observation.schema === 'reset-observation/v1' && observation.trialId === event.trialId &&
+        observation.sourceSha256 === proof.sourceSha256 && observation.observer === authority.observerDigest &&
+        observation.environmentSha256 === authority.environmentSha256 &&
+        observation.routing === 'stable' && observation.ownership === 'clear' &&
+        observation.operations === 'quiescent' && observation.observerState === 'terminated',
+      'Reconciliation lacks matching reset and termination observations');
+    } else {
+      const evidence = prior.filter(record => ['outcome', 'reconcile'].includes(record.type) &&
+        (record.trialId === event.attemptId + '-H' || record.trialId === event.attemptId + '-C') &&
+        (record.outcome || record.aborted));
+      const sources = evidence.map(record => digest(committedBytes[record.sequence - 1]));
+      const invalid = evidence.find(record => record.trialId === event.invalidTrialId);
+      requireCondition(sources.length === 2 && JSON.stringify(proof.sourceSha256s) === JSON.stringify(sources) &&
+        proof.decision === event.decision && (event.decision !== 'replace' ||
+          (invalid && proof.invalidTrialId === event.invalidTrialId && proof.technicalReason === event.technicalReason &&
+            proof.observedValidity === (invalid.outcome?.validity.status ?? 'aborted') &&
+            JSON.stringify(proof.observedIssues) === JSON.stringify(invalid.outcome?.validity.issues ?? []) &&
+            (invalid.aborted === true || proof.observedIssues.some(present)))),
+      'Pair decision does not corroborate the committed attempt');
+    }
+    return digest(bytes);
+  }
+
+  function appendDecision(snapshot, event) {
+    const scope = fixtureProvenance;
+    requireCondition(scope || !snapshot.events.some(record => record.observationId || record.observationAttempt),
+      'Committed fixture requires its retained provenance context');
+    const head = scope?.expectedHead();
+    if (scope) requireCondition(!scope.store.resolveHead(rawLedger(), head).unacknowledged,
+      'Unacknowledged ledger prefix');
+    if (authority?.exerciseMode) event = { ...event, reviewSha256: reviewDigest(event, snapshot) };
+    const decision = append(snapshot, event);
+    if (scope) scope.acceptHead(retainTransition(scope.store, rawLedger(), head, 'decision',
+      { producer: 'fixture', time: now() }).id);
+    return decision;
+  }
+
   return {
+    verificationSnapshot(expectedClosure) {
+      requireCondition(authority?.contractSha256 && !authority.substitute,
+        'Authenticated read-only replay and approved contract are required');
+      const snapshot = load();
+      checkAuthority(snapshot);
+      const head = authority.store.resolveHead(snapshot.bytes, authority.expectedHead,
+        { final: expectedClosure !== undefined, expectedClosure }).head;
+      const final = expectedClosure !== undefined;
+      requireCondition(!final || snapshot.state.closed, 'Expected closure lacks semantic coverage');
+      return { verifiedLedger: { manifest: Buffer.from(approvedManifest), records: snapshot.bytes, logicalRoot: authority.logicalRoot },
+        events: snapshot.events, mode, exerciseMode: authority.exerciseMode ?? null,
+        contractSha256: authority.contractSha256, sourceRevision: authority.sourceRevision,
+        observerDigest: authority.observerDigest, environmentSha256: authority.environmentSha256,
+        commitmentHead: head.id, final, coverage: final ? snapshot.events.at(-1) : null };
+    },
     inspect() {
-      const { state, events } = load();
+      const snapshot = load();
+      checkAuthority(snapshot);
+      const { state, events } = snapshot;
       const status = inspectState(state);
       const start = state.block?.start;
       if (start && !state.block.error && start.host === hostname() &&
@@ -328,15 +511,39 @@ export function openCollection(directory, { expectedMode, verifyEnvironment, fix
         status.status = 'started';
         status.reason = 'Starting process may still be active';
       }
-      return { mode, manifestHash, ...status, events };
+      return { mode, manifestHash, ...status, events, ...(authority?.exerciseMode && { exerciseMode: authority.exerciseMode }) };
     },
 
     async runNext() {
-      requireCondition(!rehearsal || expectedMode === 'rehearsal', 'Explicit rehearsal execution mode is required');
+      requireCondition(!verifiedLedger, 'Verified ledger snapshot is read-only');
+      if (verifiedMode) {
+        requireCondition(authority, 'Formal execution requires verified provenance admission');
+        checkAuthority(load());
+        // This is a code-level operational boundary. It has no runtime override.
+        throw new Error('Production dispatch is locked pending separate operational authorization');
+      }
+      requireCondition(mode !== 'rehearsal' || expectedMode === 'rehearsal', 'Explicit rehearsal execution mode is required');
       const snapshot = load();
+      checkAuthority(snapshot);
       const next = inspectState(snapshot.state);
       requireCondition(next.status === 'planned', 'No eligible arm: ' + next.status);
       const { trial } = next;
+      const scope = fixtureProvenance;
+      requireCondition(scope || !snapshot.events.some(event => event.observationId || event.observationAttempt),
+        'Committed fixture requires its retained provenance context');
+      let head = scope?.expectedHead();
+      let observation;
+      let stage = 'environment';
+      const completedChecks = [];
+      const challenge = scope && { attemptId: randomUUID(), challenge: randomUUID(),
+        ...(authority && { observerDigest: authority.observerDigest }) };
+      if (scope) {
+        const approval = scope.store.loadApproval();
+        requireCondition(approval.mode === 'fixture' && approval.manifestSha256 ===
+          digest(readVerified(root, 'manifest.json')), 'Fixture approval differs from the exact manifest');
+        const retained = scope.store.resolveHead(rawLedger(), head);
+        requireCondition(!retained.unacknowledged, 'Unacknowledged ledger prefix');
+      }
       const evidencePath = join(evidenceRoot, trial.trialId);
       requireCondition(!exists(evidencePath), 'Trial evidence path already exists: ' + evidencePath);
       const run = (mode === 'fixture' ? fixtureRunners : runners)?.[trial.scenario];
@@ -365,8 +572,31 @@ export function openCollection(directory, { expectedMode, verifyEnvironment, fix
         requireCondition(verified?.gitRevision === manifest.gitRevision &&
           isDeepStrictEqual(frozenMetadata(verified.frozen), manifest.frozen),
         'Verified environment differs from the manifest');
+        if (scope) {
+          completedChecks.push('environment');
+          stage = 'observation';
+          observation = await scope.observe(trial, challenge);
+          completedChecks.push('observation');
+          stage = 'identity';
+          validateObservationScope(observation, trial, challenge);
+          verifyEnvironmentEpoch(observation, { fixture: mode === 'fixture' });
+          const approval = scope.store.loadApproval();
+          requireCondition(approval.environmentSha256 === identity('approved-environment', observation.facts),
+            'Actual environment differs from retained expectations');
+          completedChecks.push('identity');
+          stage = 'freshness';
+          checkFreshness(observation, await scope.finalSample(observation));
+        }
       } catch (error) {
-        return append(snapshot, { type: 'preflight_blocked', trial, evidencePath, reason: String(error.message ?? error) });
+        const failure = scope && blockedObservation({ trial, challenge,
+          observer: authority?.observerDigest ?? 'legacy-synthetic-adapter', stage, completedChecks, error });
+        const blocked = append(snapshot, { type: 'preflight_blocked', trial, evidencePath,
+          reason: scope ? 'Fixture observation failed or unresolved' : String(error.message ?? error),
+          ...(scope && { observationAttempt: challenge, blockedObservation: failure,
+            observerUnresolved: failure.termination === 'unresolved' }) });
+        if (scope) scope.acceptHead(retainTransition(scope.store, rawLedger(), head, 'blocked',
+          { producer: 'fixture', time: now() }).id);
+        return blocked;
       }
       if (!exists(evidenceRoot)) {
         mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
@@ -374,14 +604,75 @@ export function openCollection(directory, { expectedMode, verifyEnvironment, fix
       }
       requireCondition(realpathSync(evidenceRoot) === evidenceRoot && !exists(evidencePath),
         'Trial evidence directory conflicts with the planned path');
-      const start = append(snapshot, { type: 'start', trial, evidencePath, pid: process.pid, host: hostname() });
+      let observationId;
+      if (scope) {
+        observationId = identity('observation', observation);
+        publishOnce(root, 'observation-' + observationId + '.json', canonical(observation));
+      }
+      const start = append(snapshot, { type: 'start', trial, evidencePath, pid: process.pid, host: hostname(),
+        ...(scope && { observationId }) });
       const key = join(root, trial.trialId);
       active.add(key);
       let outcome;
+      let artifactIndexId;
+      let sealDisposition;
+      let admissionRetained = false;
+      let pendingProducer = false;
+      let gate;
+      const accounting = scope && createProducerHandoff(trial);
       try {
         const { project, proxyUrl, stableConfigSha256, environmentFingerprint } = manifest.frozen;
-        const result = await run({ arm: trial.arm, trialId: trial.trialId, evidenceRoot,
-          frozen: { project, proxyUrl, stableConfigSha256, environmentFingerprint } });
+        const invoke = () => {
+          requireCondition(!verifiedMode, 'Real-runner dispatch is unconditionally locked');
+          return run({ arm: trial.arm, trialId: trial.trialId, evidenceRoot,
+            ...(scope && { accountEvidence: true, producerHandoff: accounting.handoff }),
+            frozen: { project, proxyUrl, stableConfigSha256, environmentFingerprint } });
+        };
+        let result;
+        if (scope) {
+          const records = rawLedger();
+          const proposal = proposeTransition(scope.store, records, head, 'admission',
+            { producer: 'fixture', time: now() });
+          const proposedBytes = canonical(proposal);
+          const proposedId = identity('commitment', proposal);
+          // Only a completed durable retention can enter acknowledgement recovery.
+          const admission = scope.store.retain(proposal, records, head);
+          requireCondition(admission.id === proposedId && admission.bytes.equals(proposedBytes),
+            'Retained admission differs from the exact proposal');
+          head = proposedId;
+          admissionRetained = true;
+          const permit = createDispatchPermit({ observation, start: { rawSha256: digest(records.at(-1)) },
+            verifyAdmission: async () => {
+              try { await scope.acknowledge?.(proposedId); }
+              catch (error) {
+                if (!(error instanceof AdmissionAcknowledgementLost)) throw error;
+                checkFreshness(observation, await scope.finalSample(observation));
+                scope.store.recoverExact(rawLedger(), proposedId, proposedBytes);
+              }
+              const retained = scope.store.resolveHead(rawLedger(), proposedId);
+              requireCondition(!retained.unacknowledged, 'Admission prefix changed during acknowledgement');
+              scope.acceptHead(proposedId);
+              return retained.head;
+            },
+            appendIntent: admissionId => append(load(), { type: 'dispatch_intent', trialId: trial.trialId,
+              startedAt: start.sequence, admissionId }),
+            finalSample: () => scope.finalSample(observation),
+            recordGate: (sample, intent) => { gate = dispatchGate(observationId, digest(records.at(-1)), intent, sample); },
+            invoke });
+          const completion = await Promise.race([
+            permit().then(value => ({ value })),
+            accounting.pending.then(boundary => ({ boundary }))
+          ]);
+          if (completion.boundary) {
+            pendingProducer = true;
+            const index = sealPendingRunnerEvidence({ handoff: accounting.handoff, boundary: completion.boundary,
+              root, prefix: join(collectionEvidenceDirectory(mode), trial.trialId), trial });
+            artifactIndexId = indexIdentity(index);
+            publishOnce(root, 'artifact-index-' + artifactIndexId + '.json', canonical(index));
+            sealDisposition = 'partial';
+          } else result = completion.value;
+        } else result = await invoke();
+        if (pendingProducer) throw new Error('Unresolved producer at the approved finalization boundary');
         const summaryPath = join(evidencePath, 'summary.json');
         outcome = read(summaryPath);
         checkOutcome(outcome, trial, evidencePath);
@@ -389,17 +680,59 @@ export function openCollection(directory, { expectedMode, verifyEnvironment, fix
         sync(summaryPath);
         sync(evidencePath);
         sync(evidenceRoot);
+        if (scope) {
+          const prefix = join(collectionEvidenceDirectory(mode), trial.trialId);
+          const accountable = hasRunnerEvidence(result);
+          const stagedLinks = join(root, 'controller-evidence');
+          const index = accountable ? sealRunnerEvidence({ result, root, prefix, trial,
+            linked: exists(stagedLinks) ? stagedLinks : undefined,
+            postArm: runnerEvidenceQuiescent(result)
+              ? await postArmEvidence(scope.postObserve, observation, { fixture: mode === 'fixture', dispatchAt: gate.sample.at }) : undefined }) : fixtureArtifactIndex(root, prefix, trial);
+          artifactIndexId = indexIdentity(index);
+          publishOnce(root, 'artifact-index-' + artifactIndexId + '.json', canonical(index));
+          if (accountable) sealDisposition = index.disposition;
+        }
       } catch (error) {
-        return append(load(), { type: 'interrupted', trialId: trial.trialId, reason: String(error.message ?? error) });
+        const interrupted = append(load(), { type: 'interrupted', trialId: trial.trialId,
+          reason: pendingProducer ? 'Producer remains unresolved at the approved finalization boundary'
+            : scope ? 'Fixture execution did not reach a verified terminal outcome' : String(error.message ?? error),
+          ...(gate && { dispatchGate: gate }),
+          ...(pendingProducer && { producerUnresolved: true }),
+          ...(pendingProducer && sealDisposition === 'partial' && { sealDisposition, artifactIndexId }) });
+        if (scope && admissionRetained && scope.store.resolveHead(rawLedger(), head).head.record.kind === 'admission') {
+          scope.acceptHead(retainTransition(scope.store, rawLedger(), head, 'terminal',
+            { producer: 'fixture', time: now() }).id);
+        }
+        return interrupted;
       } finally {
         active.delete(key);
       }
-      return append(load(), { type: 'outcome', trialId: trial.trialId, startedAt: start.sequence,
-        outcomeRef: join(evidencePath, 'summary.json'), outcome });
+      const terminal = append(load(), { type: 'outcome', trialId: trial.trialId, startedAt: start.sequence,
+        outcomeRef: join(evidencePath, 'summary.json'), outcome, ...(scope && { artifactIndexId, dispatchGate: gate }),
+        ...(sealDisposition && { sealDisposition }) });
+      if (scope) scope.acceptHead(retainTransition(scope.store, rawLedger(), head, 'terminal',
+        { producer: 'fixture', time: now() }).id);
+      return terminal;
+    },
+
+    closeVerifiedFixture() {
+      requireCondition(fixtureProvenance && !verifiedLedger, 'Automatic closure is restricted to the synthetic fixture');
+      const head = fixtureProvenance.expectedHead();
+      const prior = fixtureProvenance.store.resolveHead(rawLedger(), head);
+      requireCondition(prior.unacknowledged === 0, 'Unacknowledged ledger prefix');
+      const snapshot = load();
+      const { shortfalls, coveredAssignments } = snapshot.state;
+      const closed = append(snapshot, { type: 'final_closure', coverage: shortfalls.length ? 'shortfall' : 'complete',
+        completedAssignments: rehearsal ? snapshot.state.completedAssignments : coveredAssignments, shortfalls });
+      fixtureProvenance.acceptHead(retainTransition(fixtureProvenance.store, rawLedger(), head, 'closure',
+        { producer: 'fixture', time: now() }).id);
+      return closed;
     },
 
     reconcile({ authorizedBy, reason, evidenceRef, resetVerified, operationsSettled, aborted }) {
-      requireCondition(!rehearsal || expectedMode === 'rehearsal', 'Explicit rehearsal execution mode is required');
+      requireCondition(!verifiedLedger, 'Verified ledger snapshot is read-only');
+      requireCondition(!verifiedMode, 'Formal decisions require verified provenance commitments');
+      requireCondition(mode !== 'rehearsal' || expectedMode === 'rehearsal', 'Explicit rehearsal execution mode is required');
       const snapshot = load();
       const block = snapshot.state.block;
       requireCondition(block, 'No safety block to reconcile');
@@ -432,17 +765,19 @@ export function openCollection(directory, { expectedMode, verifyEnvironment, fix
         }
         if (!event.outcome) event.aborted = aborted === true;
       }
-      return append(snapshot, event);
+      return appendDecision(snapshot, event);
     },
 
     decidePair({ decision, authorizedBy, reason, evidenceRef, invalidTrialId,
       technicalReason, matchingInvalid, adjudicatedValidity }) {
+      requireCondition(!verifiedLedger, 'Verified ledger snapshot is read-only');
+      requireCondition(!verifiedMode, 'Formal decisions require verified provenance commitments');
       const snapshot = load();
       const { round } = snapshot.state;
       const event = { type: 'pair_decision', decision, attemptId: round?.attemptId, authorizedBy, reason, evidenceRef };
       if (decision === 'replace') Object.assign(event, { invalidTrialId, technicalReason, matchingInvalid,
         ...(adjudicatedValidity !== undefined && { adjudicatedValidity }), rerunOf: round?.arms.map(arm => arm.trialId) });
-      return append(snapshot, event);
+      return appendDecision(snapshot, event);
     }
   };
 }

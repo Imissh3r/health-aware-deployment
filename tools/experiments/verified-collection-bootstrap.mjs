@@ -1,0 +1,201 @@
+// Before launching this module the operator must authenticate Node and this file
+// against separately retained expectations. This module cannot authenticate itself.
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { constants, openSync, closeSync, readFileSync, lstatSync, fstatSync, realpathSync } from 'node:fs';
+import { resolve, isAbsolute, join, relative, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+function requireCondition(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+// Tests, reports, mutable runtime artifacts and secrets are not executable
+// source. Effective runtime configuration requires separate observed identity.
+export const executablePaths = Object.freeze([
+  '.nvmrc', 'compose.yaml', 'compose.comparison.yaml', 'infra/nginx/conf.d/default.conf',
+  ...['.dockerignore', 'Dockerfile', 'db.js', 'package-lock.json', 'package.json', 'server.js']
+    .map(file => 'apps/sample-app/' + file),
+  ...['driver.js', 'package.json'].map(file => 'tools/driver/' + file),
+  ...['conventional-release', 'deployment-state', 'init-nginx-runtime', 'monitor', 'nginx-routing',
+    'observe-proxy', 'probe', 'promote', 'rollback', 'validate'].map(file => 'tools/controller/' + file + '.mjs'),
+  ...['analyze-workflow-collection.mjs', 'formal-collection.mjs', 'formal-evidence-contract.json',
+    'provenance-admission.mjs', 'provenance-contract.mjs', 'provenance-receipts.mjs', 'provenance-records.mjs',
+    'provenance-seal.mjs', 'rehearsal-environment.mjs', 'run-formal-faulty-candidate.mjs',
+    'run-formal-healthy-release.mjs', 'run-formal-post-rollout-degradation.mjs',
+    'verified-collection-bootstrap.mjs', 'workflow-client-classifier.mjs', 'workflow-evidence-audit.mjs']
+    .map(file => 'tools/experiments/' + file)
+].sort());
+
+const authority = new WeakMap();
+const bootstrapFile = fileURLToPath(import.meta.url);
+const bootstrapPath = 'tools/experiments/verified-collection-bootstrap.mjs';
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+function readPinned(file) {
+  requireCondition(realpathSync(file) === file, 'Symlink or ambiguous bootstrap input');
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    requireCondition(before.isFile() && before.nlink === 1n, 'Pinned bootstrap input is not a unique regular file');
+    const bytes = readFileSync(fd);
+    const same = stat => ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs', 'nlink'].every(key => stat[key] === before[key]);
+    requireCondition(same(fstatSync(fd, { bigint: true })) && same(lstatSync(file, { bigint: true })) &&
+      BigInt(bytes.length) === before.size, 'Pinned bootstrap input changed during read');
+    return bytes;
+  } finally { closeSync(fd); }
+}
+
+export function verifiedExecutionScope(context) {
+  return authority.get(context);
+}
+
+export function verifyExecutableClosure({ root, source, requiredPaths, revision, git, runtime, launch, fixture = false }) {
+  requireCondition(process.execArgv.length === 0 &&
+    ['NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'GIT_DIR', 'GIT_WORK_TREE',
+      'GIT_INDEX_FILE', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'].every(key => !process.env[key]),
+  'Unsafe launch environment');
+  requireCondition(runtime.node === process.version && runtime.execPath === process.execPath &&
+    isDigest(runtime.sha256) && sha256(readPinned(process.execPath)) === runtime.sha256 &&
+    launch.cwd === process.cwd() && launch.cwd === root && realpathSync(root) === root &&
+    isAbsolute(git) && realpathSync(git) === git, 'Runtime or invocation mismatch');
+  requireCondition(Array.isArray(requiredPaths) && JSON.stringify([...requiredPaths].sort()) === JSON.stringify(executablePaths) &&
+    Object.keys(source).length === requiredPaths.length, 'Invalid executable closure scope');
+  const gitRead = args => execFileSync(git, ['--no-optional-locks', '-C', root, ...args],
+    { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim();
+  requireCondition(/^[a-f0-9]{40}$/.test(revision) && (fixture ||
+    (gitRead(['rev-parse', 'HEAD']) === revision &&
+    gitRead(['status', '--porcelain=v1', '--untracked-files=all']) === '')), 'Approved clean revision required');
+  for (const path of requiredPaths) {
+    requireCondition(typeof path === 'string' && !isAbsolute(path) && !path.includes('\\') &&
+      path.split('/').every(part => part && part !== '.' && part !== '..') &&
+      Object.hasOwn(source, path) && /^[a-f0-9]{64}$/.test(source[path]), 'Missing or unsafe executable path');
+    requireCondition(sha256(readPinned(join(root, path))) === source[path],
+      'Executable bytes differ from approved closure');
+  }
+}
+
+
+// The separately selected approval file is authenticated by its raw digest
+// before decoding. The operator verifies the Node and bootstrap bytes first.
+export async function openApprovedCollection({ approvalPath, approvalSha256, bootstrapSha256, candidate, root, substitute, relocatedCandidate }) {
+  requireCondition(isDigest(bootstrapSha256) && sha256(readPinned(bootstrapFile)) === bootstrapSha256 &&
+    join(root, bootstrapPath) === bootstrapFile, 'Separately expected bootstrap bytes or location differ');
+  const readRoot = relocatedCandidate ?? candidate;
+  requireCondition(isAbsolute(approvalPath) && realpathSync(approvalPath) === approvalPath &&
+    isAbsolute(candidate) && resolve(candidate) === candidate &&
+    isAbsolute(readRoot) && realpathSync(readRoot) === readRoot, 'Unsafe approval or collection root');
+  const approvalBytes = readPinned(approvalPath);
+  requireCondition(sha256(approvalBytes) === approvalSha256, 'Separately expected approval bytes do not match');
+  const decode = bytes => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  const approval = decode(approvalBytes);
+  requireCondition(approval.schema === 'execution-approval/v1' && approval.candidate === candidate &&
+    ['formal', 'qualification', 'fixture'].includes(approval.mode) && isDigest(approval.manifestSha256) &&
+    isDigest(approval.environmentSha256) && isDigest(approval.expectedHead) &&
+    isDigest(approval.approvalId) && typeof approval.collection === 'string' &&
+    typeof approval.commitmentRoot === 'string' && Array.isArray(approval.assignments) &&
+    approval.assignments.length > 0 && new Set(approval.assignments).size === approval.assignments.length,
+  'Unapproved collection scope');
+  const insideTemporary = path => {
+    const rel = relative(realpathSync(tmpdir()), path);
+    return rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+  };
+  if (substitute) {
+    requireCondition(approval.mode === 'fixture' && ['formal', 'qualification'].includes(approval.exerciseMode) &&
+      [root, candidate, approvalPath, approval.commitmentRoot].every(insideTemporary),
+    'Substitute admission requires an authenticated isolated fixture scope');
+  }
+  if (approval.mode !== 'fixture' || approval.exerciseMode !== undefined) {
+    const exactFields = (record, expected) =>
+      record && Object.keys(record).sort().join(',') === expected;
+    const execution = approval.execution;
+    requireCondition(exactFields(execution, 'git,gitSha256,launch,revision,runtime,source') &&
+      exactFields(execution.runtime, 'execPath,node,sha256') && exactFields(execution.launch, 'cwd') &&
+      isAbsolute(execution.git) && isDigest(execution.gitSha256) &&
+      sha256(readPinned(execution.git)) === execution.gitSha256, 'Unapproved execution tool or launch schema');
+  }
+  verifyExecutableClosure({ ...approval.execution, requiredPaths: executablePaths, root,
+    fixture: approval.mode === 'fixture' });
+  const manifest = readPinned(join(readRoot, 'manifest.json'));
+  requireCondition(sha256(manifest) === approval.manifestSha256, 'Unapproved manifest bytes');
+  const wrapper = decode(manifest);
+  requireCondition(wrapper.mode === approval.mode && wrapper.manifest.gitRevision === approval.execution.revision,
+    'Unapproved manifest mode or revision');
+  const { parseRecord } = await import('./provenance-records.mjs');
+  const strict = parseRecord(approvalBytes);
+  const fields = ['approvalId', 'assignments', 'candidate', 'collection', 'commitmentRoot', 'environmentSha256',
+    'execution', 'expectedHead', 'manifestSha256', 'mode', 'schema'];
+  if (strict.mode !== 'fixture' || strict.exerciseMode !== undefined) {
+    fields.push('contractSha256', 'configuration', 'reviewers');
+    requireCondition(Array.isArray(strict.reviewers) && strict.reviewers.length > 0 &&
+      new Set(strict.reviewers).size === strict.reviewers.length &&
+      strict.reviewers.every(id => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(id)),
+    'Invalid approved reviewer identities');
+    const configuration = strict.configuration;
+    const frozen = wrapper.manifest.frozen;
+    requireCondition(isDigest(strict.contractSha256) &&
+      strict.contractSha256 === approval.execution.source['tools/experiments/formal-evidence-contract.json'] &&
+      configuration && Object.keys(configuration).sort().join(',') ===
+        'composeConfigSha256,project,proxyUrl,stableConfigSha256' &&
+      isDigest(configuration.composeConfigSha256) && isDigest(configuration.stableConfigSha256) &&
+      Object.entries(configuration).every(([key, value]) => frozen?.[key] === value),
+    'Invalid approval-bound configuration or evidence contract');
+  }
+  if (relocatedCandidate !== undefined) {
+    requireCondition(!substitute && strict.relocation?.collection === readRoot &&
+      Object.keys(strict.relocation).join(',') === 'collection', 'Unapproved evidence relocation');
+    fields.push('relocation');
+  }
+  if (strict.exerciseMode !== undefined) {
+    requireCondition(strict.mode === 'fixture' && ['formal', 'qualification'].includes(strict.exerciseMode) &&
+      ((wrapper.manifest.purpose === 'rehearsal') === (strict.exerciseMode === 'qualification')),
+    'Synthetic assignment scope differs');
+    fields.push('exerciseMode');
+  }
+  requireCondition(Object.keys(strict).sort().join(',') === fields.sort().join(',') &&
+    strict.assignments.every(id => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(id)),
+  'Invalid execution approval schema');
+  parseRecord(manifest, { exact: false });
+  const { openCommitments } = await import('./provenance-receipts.mjs');
+  const store = openCommitments({ root: approval.commitmentRoot, repository: root, candidate: readRoot,
+    collection: approval.collection, approvalId: approval.approvalId });
+  const retained = store.loadApproval();
+  requireCondition(retained.mode === approval.mode && retained.manifestSha256 === approval.manifestSha256 &&
+    retained.environmentSha256 === approval.environmentSha256 && retained.exerciseMode === approval.exerciseMode &&
+    retained.contractSha256 === strict.contractSha256 &&
+    JSON.stringify(retained.reviewers) === JSON.stringify(strict.reviewers) &&
+    JSON.stringify(retained.configuration) === JSON.stringify(strict.configuration), 'Retained approval differs from execution scope');
+  const context = Object.freeze({});
+  authority.set(context, Object.freeze({ root: readRoot, logicalRoot: candidate, mode: approval.mode,
+    manifestSha256: approval.manifestSha256, assignments: Object.freeze([...approval.assignments]),
+    store, expectedHead: approval.expectedHead, environmentSha256: approval.environmentSha256,
+    exerciseMode: approval.exerciseMode, reviewers: Object.freeze(strict.reviewers ?? []), observerDigest: approval.execution.source['tools/experiments/rehearsal-environment.mjs'],
+    contractSha256: strict.contractSha256, sourceRevision: approval.execution.revision, substitute }));
+  const { openVerifiedCollection } = await import('./formal-collection.mjs');
+  return openVerifiedCollection(readRoot, context);
+}
+
+export async function inspectApprovedCollection(input) {
+  return (await openApprovedCollection(input)).inspect();
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [approvalPath, approvalSha256, candidate, bootstrapSha256, ...extra] = process.argv.slice(2);
+  if (!approvalPath || !approvalSha256 || !candidate || !bootstrapSha256 || extra.length) {
+    throw new Error('Usage: verified-collection-bootstrap.mjs APPROVAL_FILE APPROVAL_SHA256 CANDIDATE BOOTSTRAP_SHA256');
+  }
+  // Finish bootstrap module evaluation before loading its coordinator consumer.
+  setImmediate(async () => {
+    try {
+      const result = await inspectApprovedCollection({
+        approvalPath, approvalSha256, candidate, bootstrapSha256, root: process.cwd()
+      });
+      console.log(JSON.stringify(result));
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 1;
+    }
+  });
+}

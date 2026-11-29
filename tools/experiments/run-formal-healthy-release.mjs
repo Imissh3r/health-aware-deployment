@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { accountRunnerEvidence } from './provenance-seal.mjs';
 import { classifyWorkflowClient } from './workflow-client-classifier.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -12,6 +13,7 @@ const WINDOW = 60n * SECOND;
 const DURATION = 120n * SECOND;
 const WARMUP = 5n * SECOND;
 const SETTLEMENT = 30n * SECOND;
+const DRIVER_HARD_STOP_MS = 160_000;
 const STARTUP = 10n * SECOND;
 const CONTROLLER_TIMEOUT_MS = 35_000;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -128,7 +130,7 @@ function parseRequests(text) {
   return records.map(row => Object.fromEntries(header.map((column, index) => [column, row[index]])));
 }
 
-export function readWorkload(directory, runId) {
+export function readWorkload(directory, runId, readBytes = path => readFileSync(join(directory, path))) {
   const files = {};
   for (const [key, name, parse] of [
     ['run', 'run.json', JSON.parse], ['requests', 'requests.csv', parseRequests]
@@ -136,7 +138,7 @@ export function readWorkload(directory, runId) {
     const path = join(runId, name);
     let digest = null;
     try {
-      const bytes = readFileSync(join(directory, path));
+      const bytes = readBytes(path);
       digest = sha256(bytes);
       files[key] = { path, sha256: digest, value: parse(bytes.toString('utf8')) };
     } catch (error) {
@@ -151,7 +153,7 @@ export function readWorkload(directory, runId) {
  * frozen supplies { project, proxyUrl, stableConfigSha256, environmentFingerprint }.
  * The optional second argument supplies offline adapters for deterministic tests.
  */
-export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, frozen }, adapters) {
+export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, frozen, accountEvidence, producerHandoff }, adapters) {
   if (!['H', 'C'].includes(arm) || !safeName(trialId) || !evidenceRoot ||
       !safeName(frozen?.project) || typeof frozen.environmentFingerprint !== 'string' || !frozen.environmentFingerprint ||
       !/^[a-f0-9]{64}$/.test(frozen.stableConfigSha256 ?? '')) {
@@ -164,7 +166,10 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
     project: frozen.project, proxyUrl: url.href, stableConfigSha256: frozen.stableConfigSha256,
     environmentFingerprint: frozen.environmentFingerprint
   };
-  const ops = adapters ?? liveAdapters(environment);
+  if (accountEvidence && !adapters) throw new Error('Accounted production dispatch is locked');
+  const baseOps = adapters ?? liveAdapters(environment);
+  const accounting = accountEvidence && accountRunnerEvidence(baseOps, 'S1', trialId, producerHandoff);
+  const ops = accounting ? accounting.ops : baseOps;
   const directory = resolve(evidenceRoot, trialId);
   mkdirSync(resolve(evidenceRoot), { recursive: true });
   mkdirSync(directory);
@@ -276,9 +281,11 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
       const arrival = record('driver_start_notification_received', { payload });
       if (++notificationCount === 1) notification.resolve({ payload, arrival });
     });
+    accounting?.driverBoundary(driver.hardStopAt);
     const driverDone = driver.finished.then(result => {
       driverExit = record('driver_finished', capture('driver', result));
       closeAdmission('driver_exit', driverExit);
+      accounting?.observerBoundary(time(driverExit) + SETTLEMENT);
       return driverExit;
     });
     driver = { ...driver, finished: driverDone };
@@ -301,9 +308,10 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
     bracket = clock;
     horizon = BigInt(bracket.start_before_ns) + DURATION;
     const latestHorizon = BigInt(bracket.start_after_ns) + DURATION;
-    void ops.waitUntil(horizon, admissionTimer.signal).then(() => {
+    const waitForAdmission = () => ops.waitUntil(horizon, admissionTimer.signal).then(() => {
       if (ops.now() >= horizon) closeAdmission('prospective_limit_reached');
     }, () => { if (!admissionTimer.signal.aborted) closeAdmission('admission_timer_failed'); });
+    void (accounting ? accounting.admission(waitForAdmission) : waitForAdmission());
     const warm = BigInt(bracket.start_after_ns) + WARMUP;
     const warmupTimer = new AbortController();
     try {
@@ -364,7 +372,7 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
         deployExit = record('deployment_observation_failed', { reason: message(error) });
       }
     })();
-    observerTask = observe();
+    observerTask = accounting ? accounting.observe(observe) : observe();
     await ops.waitUntil(cutoff);
     completedPrimaryWait = true;
     record('primary_cutoff_observed', { cutoff_ns: cutoff.toString() });
@@ -508,6 +516,7 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
     classifier: 'classifier.json'
   };
   artifact('summary.json', JSON.stringify(result, null, 2) + '\n');
+  accounting?.finish(result, safeToInspect);
   return result;
 }
 
@@ -642,14 +651,15 @@ export function liveAdapters(frozen) {
     startDriver(args, onMessage) {
       const task = childProcess(args, onMessage);
       const timeout = setTimeout(() => task.child.kill('SIGTERM'), 150_000);
-      const hardTimeout = setTimeout(() => task.child.kill('SIGKILL'), 160_000);
+      const hardStopAt = now() + BigInt(DRIVER_HARD_STOP_MS) * 1_000_000n;
+      const hardTimeout = setTimeout(() => task.child.kill('SIGKILL'), DRIVER_HARD_STOP_MS);
       timeout.unref();
       hardTimeout.unref();
       task.finished.then(() => {
         clearTimeout(timeout);
         clearTimeout(hardTimeout);
       });
-      return { ...task, stop: () => task.child.kill('SIGTERM') };
+      return { ...task, hardStopAt, stop: () => task.child.kill('SIGTERM') };
     },
     driverRunning: ({ child }) => child.exitCode === null && child.signalCode === null,
     deploy: arm => controllerCommand(arm === 'H' ? ['tools/controller/promote.mjs']
