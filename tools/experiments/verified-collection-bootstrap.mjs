@@ -20,7 +20,8 @@ export const executablePaths = Object.freeze([
   ...['driver.js', 'package.json'].map(file => 'tools/driver/' + file),
   ...['conventional-release', 'deployment-state', 'init-nginx-runtime', 'monitor', 'nginx-routing',
     'observe-proxy', 'probe', 'promote', 'rollback', 'validate'].map(file => 'tools/controller/' + file + '.mjs'),
-  ...['analyze-workflow-collection.mjs', 'formal-collection.mjs', 'formal-evidence-contract.json',
+  ...['analyze-workflow-collection.mjs', 'database-observer-adapter.mjs', 'database-observer-qualification.mjs',
+    'production-database-observation.mjs', 'formal-collection.mjs', 'formal-evidence-contract.json',
     'provenance-admission.mjs', 'provenance-contract.mjs', 'provenance-receipts.mjs', 'provenance-records.mjs',
     'provenance-seal.mjs', 'rehearsal-environment.mjs', 'run-formal-faulty-candidate.mjs',
     'run-formal-healthy-release.mjs', 'run-formal-post-rollout-degradation.mjs',
@@ -154,6 +155,15 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     'Synthetic assignment scope differs');
     fields.push('exerciseMode');
   }
+  if (strict.productionObserver !== undefined) {
+    const { validateProductionObserver } = await import('./production-database-observation.mjs');
+    validateProductionObserver(strict.productionObserver, { mode: strict.mode, assignments: strict.assignments,
+      source: strict.execution.source, relocated: relocatedCandidate !== undefined, substitute });
+    requireCondition(strict.productionObserver.environmentSha256 === strict.environmentSha256 &&
+      strict.productionObserver.runtime.runtimeSha256 === strict.execution.runtime.sha256,
+    'Production observer execution or environment scope differs');
+    fields.push('productionObserver');
+  }
   requireCondition(Object.keys(strict).sort().join(',') === fields.sort().join(',') &&
     strict.assignments.every(id => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(id)),
   'Invalid execution approval schema');
@@ -166,13 +176,24 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     retained.environmentSha256 === approval.environmentSha256 && retained.exerciseMode === approval.exerciseMode &&
     retained.contractSha256 === strict.contractSha256 &&
     JSON.stringify(retained.reviewers) === JSON.stringify(strict.reviewers) &&
+    JSON.stringify(retained.productionObserver) === JSON.stringify(strict.productionObserver) &&
     JSON.stringify(retained.configuration) === JSON.stringify(strict.configuration), 'Retained approval differs from execution scope');
+  const freeze = value => {
+    if (value && typeof value === 'object') {
+      for (const child of Object.values(value)) freeze(child);
+      Object.freeze(value);
+    }
+    return value;
+  };
   const context = Object.freeze({});
   authority.set(context, Object.freeze({ root: readRoot, logicalRoot: candidate, mode: approval.mode,
     manifestSha256: approval.manifestSha256, assignments: Object.freeze([...approval.assignments]),
     store, expectedHead: approval.expectedHead, environmentSha256: approval.environmentSha256,
-    exerciseMode: approval.exerciseMode, reviewers: Object.freeze(strict.reviewers ?? []), observerDigest: approval.execution.source['tools/experiments/rehearsal-environment.mjs'],
-    contractSha256: strict.contractSha256, sourceRevision: approval.execution.revision, substitute }));
+    exerciseMode: approval.exerciseMode, reviewers: Object.freeze(strict.reviewers ?? []), observerDigest: strict.productionObserver?.observerDigest ??
+      approval.execution.source['tools/experiments/rehearsal-environment.mjs'], git: strict.execution.git,
+    contractSha256: strict.contractSha256, sourceRevision: approval.execution.revision,
+    productionObserver: freeze(strict.productionObserver),
+    observerRecordRoot: join(strict.commitmentRoot, strict.collection), substitute }));
   const { openVerifiedCollection } = await import('./formal-collection.mjs');
   return openVerifiedCollection(readRoot, context);
 }

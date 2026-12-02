@@ -344,11 +344,11 @@ export async function openVerifiedCollection(directory, executionContext) {
       observe: substitute.observe, finalSample: substitute.finalSample, acknowledge: substitute.acknowledge,
       postObserve: substitute.postObserve }
   };
-  return openCollectionInternal(directory, { ...fixture, expectedMode: authority.mode }, authority);
+  return openCollectionInternal(directory, { ...fixture, expectedMode: authority.mode }, authority, executionContext);
 }
 
 function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fixtureRunners,
-  now = () => new Date(), verifiedLedger, fixtureProvenance }, authority) {
+  now = () => new Date(), verifiedLedger, fixtureProvenance }, authority, executionContext) {
   const root = realpathSync(directory);
   const approvedManifest = authority && readVerified(root, 'manifest.json');
   const { mode, manifest } = approvedManifest ? JSON.parse(approvedManifest)
@@ -528,26 +528,77 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       const next = inspectState(snapshot.state);
       requireCondition(next.status === 'planned', 'No eligible arm: ' + next.status);
       const { trial } = next;
-      const scope = fixtureProvenance;
+      let scope = fixtureProvenance;
+      let productionBinding;
+      let stage = 'environment';
+      const completedChecks = [];
+      if (verifiedMode) {
+        productionBinding = authority.productionObserver;
+        requireCondition(mode === 'formal' && productionBinding, 'Fresh verified production observer approval required');
+        const { createProductionObservation, productionObservationClaim, productionSample } = await import('./production-database-observation.mjs');
+        const { verifiedObserverTransport } = await import('./database-observer-qualification.mjs');
+        const { observeRehearsalEnvironment } = await import('./rehearsal-environment.mjs');
+        const transport = await verifiedObserverTransport(executionContext);
+        const binding = productionBinding;
+        const observations = authority.observerRecordRoot;
+        const monotonic = process.hrtime.bigint;
+        const bootIdentity = () => readFileSync('/proc/sys/kernel/random/boot_id', 'ascii').trim();
+        let retainedHead = authority.expectedHead;
+        let transcript;
+        let preAdmissionSample;
+        const verifyContinuity = async (observation, evidence) => {
+          const current = await transport.runtime({ signal: AbortSignal.timeout(5000), deadline: monotonic() + 5_000_000_000n });
+          requireCondition(isDeepStrictEqual(current, evidence?.runtime), 'Observer runtime continuity changed');
+          return productionSample(binding, observation, bootIdentity(), monotonic);
+        };
+        scope = {
+          producer: 'production', store: authority.store,
+          expectedHead: () => retainedHead, acceptHead: id => { retainedHead = id; },
+          observe: createProductionObservation(binding, {
+            ...transport, now: monotonic, bootIdentity,
+            finalContinuity: async (observation, evidence) => {
+              preAdmissionSample = await verifyContinuity(observation, evidence);
+            },
+            onEnvironment: () => {
+              completedChecks.push('environment');
+              stage = 'observation';
+            },
+            metadata: async options => {
+              const observed = await observeRehearsalEnvironment({ ...options, command: transport.command });
+              requireCondition(observed.gitRevision === manifest.gitRevision &&
+                isDeepStrictEqual(frozenMetadata(observed.frozen), manifest.frozen),
+              'Verified environment differs from the manifest');
+              return observed;
+            },
+            ...productionObservationClaim(observations, binding),
+            retain: evidence => {
+              transcript = evidence;
+              publishOnce(observations, 'observer-transcript-' + binding.attemptId + '.json', canonical(evidence));
+            }
+          }),
+          preAdmissionSample: () => preAdmissionSample,
+          finalSample: observation => verifyContinuity(observation, transcript)
+        };
+      }
       requireCondition(scope || !snapshot.events.some(event => event.observationId || event.observationAttempt),
         'Committed fixture requires its retained provenance context');
       let head = scope?.expectedHead();
       let observation;
-      let stage = 'environment';
-      const completedChecks = [];
-      const challenge = scope && { attemptId: randomUUID(), challenge: randomUUID(),
-        ...(authority && { observerDigest: authority.observerDigest }) };
+      const challenge = productionBinding ? { attemptId: productionBinding.attemptId,
+        challenge: productionBinding.challenge, observerDigest: authority.observerDigest } :
+        scope && { attemptId: randomUUID(), challenge: randomUUID(),
+          ...(authority && { observerDigest: authority.observerDigest }) };
       if (scope) {
         const approval = scope.store.loadApproval();
-        requireCondition(approval.mode === 'fixture' && approval.manifestSha256 ===
-          digest(readVerified(root, 'manifest.json')), 'Fixture approval differs from the exact manifest');
+        requireCondition(approval.mode === (verifiedMode ? 'formal' : 'fixture') && approval.manifestSha256 ===
+          digest(readVerified(root, 'manifest.json')), 'Scoped approval differs from the exact manifest');
         const retained = scope.store.resolveHead(rawLedger(), head);
         requireCondition(!retained.unacknowledged, 'Unacknowledged ledger prefix');
       }
       const evidencePath = join(evidenceRoot, trial.trialId);
       requireCondition(!exists(evidencePath), 'Trial evidence path already exists: ' + evidencePath);
       const run = (mode === 'fixture' ? fixtureRunners : runners)?.[trial.scenario];
-      requireCondition(typeof run === 'function' && typeof verifyEnvironment === 'function',
+      requireCondition(typeof run === 'function' && (verifiedMode || typeof verifyEnvironment === 'function'),
         'Execution requires a scenario runner and an explicit environment verifier');
       try {
         requireCondition(manifest.gitRevision && manifest.frozen, 'Frozen Git and environment metadata are required');
@@ -568,13 +619,17 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
               'Rehearsal requires the explicit comparison Compose file list');
           }
         }
-        const verified = await verifyEnvironment(copy({ gitRevision: manifest.gitRevision, frozen: manifest.frozen }));
-        requireCondition(verified?.gitRevision === manifest.gitRevision &&
-          isDeepStrictEqual(frozenMetadata(verified.frozen), manifest.frozen),
-        'Verified environment differs from the manifest');
+        if (!verifiedMode) {
+          const verified = await verifyEnvironment(copy({ gitRevision: manifest.gitRevision, frozen: manifest.frozen }));
+          requireCondition(verified?.gitRevision === manifest.gitRevision &&
+            isDeepStrictEqual(frozenMetadata(verified.frozen), manifest.frozen),
+          'Verified environment differs from the manifest');
+        }
         if (scope) {
-          completedChecks.push('environment');
-          stage = 'observation';
+          if (!verifiedMode) {
+            completedChecks.push('environment');
+            stage = 'observation';
+          }
           observation = await scope.observe(trial, challenge);
           completedChecks.push('observation');
           stage = 'identity';
@@ -585,17 +640,17 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
             'Actual environment differs from retained expectations');
           completedChecks.push('identity');
           stage = 'freshness';
-          checkFreshness(observation, await scope.finalSample(observation));
+          checkFreshness(observation, verifiedMode ? scope.preAdmissionSample() : await scope.finalSample(observation));
         }
       } catch (error) {
         const failure = scope && blockedObservation({ trial, challenge,
           observer: authority?.observerDigest ?? 'legacy-synthetic-adapter', stage, completedChecks, error });
         const blocked = append(snapshot, { type: 'preflight_blocked', trial, evidencePath,
-          reason: scope ? 'Fixture observation failed or unresolved' : String(error.message ?? error),
+          reason: scope ? (verifiedMode ? 'Production observation failed or unresolved' : 'Fixture observation failed or unresolved') : String(error.message ?? error),
           ...(scope && { observationAttempt: challenge, blockedObservation: failure,
             observerUnresolved: failure.termination === 'unresolved' }) });
         if (scope) scope.acceptHead(retainTransition(scope.store, rawLedger(), head, 'blocked',
-          { producer: 'fixture', time: now() }).id);
+          { producer: scope.producer ?? 'fixture', time: now() }).id);
         return blocked;
       }
       if (!exists(evidenceRoot)) {
@@ -632,7 +687,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
         if (scope) {
           const records = rawLedger();
           const proposal = proposeTransition(scope.store, records, head, 'admission',
-            { producer: 'fixture', time: now() });
+            { producer: scope.producer ?? 'fixture', time: now() });
           const proposedBytes = canonical(proposal);
           const proposedId = identity('commitment', proposal);
           // Only a completed durable retention can enter acknowledgement recovery.
@@ -701,7 +756,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           ...(pendingProducer && sealDisposition === 'partial' && { sealDisposition, artifactIndexId }) });
         if (scope && admissionRetained && scope.store.resolveHead(rawLedger(), head).head.record.kind === 'admission') {
           scope.acceptHead(retainTransition(scope.store, rawLedger(), head, 'terminal',
-            { producer: 'fixture', time: now() }).id);
+            { producer: scope.producer ?? 'fixture', time: now() }).id);
         }
         return interrupted;
       } finally {
@@ -711,7 +766,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
         outcomeRef: join(evidencePath, 'summary.json'), outcome, ...(scope && { artifactIndexId, dispatchGate: gate }),
         ...(sealDisposition && { sealDisposition }) });
       if (scope) scope.acceptHead(retainTransition(scope.store, rawLedger(), head, 'terminal',
-        { producer: 'fixture', time: now() }).id);
+        { producer: scope.producer ?? 'fixture', time: now() }).id);
       return terminal;
     },
 

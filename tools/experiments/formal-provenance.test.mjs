@@ -718,7 +718,7 @@ test('approved S2/S3 replay requires evidence of a corroborated operator branch 
 });
 
 test('CF01 verifiedMode inspects evidence-backed formal and qualification ledgers without dispatch', async t => {
-  for (const mode of ['formal', 'qualification']) await t.test(mode, async sub => {
+  for (const mode of ['formal', 'qualification', 'fixture']) await t.test(mode, async sub => {
     const base = temporary(sub);
     const root = join(base, 'source');
     const candidate = join(base, 'candidate');
@@ -747,7 +747,7 @@ esac
       stableConfigSha256: '1'.repeat(64), environmentFingerprint: '2'.repeat(64),
       composeConfigSha256: '3'.repeat(64), composeConfigRef: 'fixture:compose', preflightRef: 'fixture:preflight',
       imageDigests: { candidate: 'sha256:' + '4'.repeat(64) } };
-    const manifest = mode === 'formal' ? generateCollectionManifest({ seed: '01', gitRevision: revision, frozen })
+    const manifest = mode !== 'qualification' ? generateCollectionManifest({ seed: '01', gitRevision: revision, frozen })
       : generateRehearsalManifest({ sessionId: 'cf01', gitRevision: revision, frozen, arms: [{ scenario: 'S1', arm: 'H' }] });
     const assignments = manifest.arms ?? manifest.pairs.flatMap(pair => pair.original.arms);
     const wrapper = { mode, manifest };
@@ -759,7 +759,6 @@ esac
       contractSha256: source['tools/experiments/formal-evidence-contract.json'], reviewers: ['fixture'],
       configuration: Object.fromEntries(['composeConfigSha256', 'project', 'proxyUrl', 'stableConfigSha256']
         .map(key => [key, frozen[key]])) };
-    const approvalId = identity('approval', retained);
     const observer = source['tools/experiments/rehearsal-environment.mjs'];
     const approvalPath = join(base, 'approved.json');
     const entry = join(base, 'inspect.mjs');
@@ -785,12 +784,40 @@ esac
     const variants = ['empty-report', 'valid', 'missing', 'substituted', 'malformed', 'conflicting',
       'blocked-observer', 'blocked-termination', 'blocked-assignment', 'blocked-challenge', 'blocked-facts'];
     if (mode === 'formal') variants.push('pair-missing', 'pair-substituted', 'pair-malformed', 'pair-conflicting');
+    const runtime = { node: process.version, execPath: process.execPath, sha256: digest(readFileSync(process.execPath)) };
+    const { databaseTarget } = await import('./database-observer-adapter.mjs');
+    const trial = assignments[0];
+    const productionObserver = {
+      schema: 'production-database-observation/v1', attemptId: 'approval-attempt', challenge: 'approval-challenge',
+      trialId: trial.trialId, driverRunId: trial.driverRunId, session: 'approval-session',
+      issued: '0', expires: '60000000000', epoch: 'a'.repeat(64), environmentSha256: retained.environmentSha256,
+      observerDigest: source['tools/experiments/database-observer-adapter.mjs'], executionUser: '999:999',
+      placement: { docker: '/usr/bin/docker', context: 'default', endpoint: 'unix:///var/run/docker.sock',
+        psql: '/usr/bin/psql', timeout: '/usr/bin/timeout', socket: '/var/run/postgresql', port: 5432,
+        container: databaseTarget.container, image: databaseTarget.image, role: databaseTarget.role,
+        observerOid: databaseTarget.observerOid },
+      runtime: { bootId: '00000000-0000-0000-0000-000000000000', networkId: 'a'.repeat(64),
+        socketInode: 1, socketDevice: 1, runtimeSha256: runtime.sha256 },
+      expected: { database: databaseTarget.database, oid: 42, serverVersion: '170011', systemIdentity: null,
+        postmasterStart: '2026-11-28T00:00:00.000Z', serverEncoding: 'UTF8', maxConnections: 100,
+        defaultIsolation: 'read committed' }
+    };
+    if (mode === 'fixture') variants.length = 0;
+    variants.unshift('observer-binding-valid');
+    if (mode === 'formal') variants.unshift('observer-binding-missing', 'observer-binding-mismatch');
     for (const variant of variants) {
+      const bindingVariant = variant.startsWith('observer-binding-');
+      const retainedApproval = { ...retained };
+      if (bindingVariant && variant !== 'observer-binding-missing') {
+        retainedApproval.productionObserver = variant === 'observer-binding-mismatch'
+          ? { ...productionObserver, challenge: 'different' } : productionObserver;
+      }
+      const approvalId = identity('approval', retainedApproval);
       const records = [];
       const time = new Date('2026-11-28T00:00:00.000Z');
       const storeRoot = join(commitmentRoot, variant);
       mkdirSync(join(storeRoot, collection, 'commitments'), { recursive: true });
-      publishOnce(storeRoot, collection + '/approval.json', canonical(retained));
+      publishOnce(storeRoot, collection + '/approval.json', canonical(retainedApproval));
       const store = openCommitments({ root: storeRoot, repository: root, candidate, collection, approvalId });
       let head = store.retain({ approval: approvalId, collection, kind: 'genesis', sequence: 1,
         predecessor: null, prefix: ledgerPrefix([], 0), count: 0, associated: null, producer: 'fixture',
@@ -802,7 +829,7 @@ esac
         if (kind) head = retainTransition(store, records, head, kind, { producer: 'fixture', time }).id;
         return digest(bytes);
       };
-      if (variant !== 'empty-report') {
+      if (!bindingVariant && variant !== 'empty-report') {
         const trial = assignments[0];
         const evidencePath = join(candidate, mode === 'qualification' ? 'qualification-evidence' : 'trial-evidence', trial.trialId);
         const attempt = { attemptId: 'attempt', challenge: 'challenge', observerDigest: observer };
@@ -856,9 +883,9 @@ esac
         }
       }
       const approval = canonical({ ...retained, schema: 'execution-approval/v1', approvalId, expectedHead: head,
-        candidate, commitmentRoot: storeRoot, assignments: assignments.map(arm => arm.trialId),
+        ...(bindingVariant && { productionObserver }), candidate, commitmentRoot: storeRoot, assignments: assignments.map(arm => arm.trialId),
         execution: { git, gitSha256: digest(readFileSync(git)), revision, source, launch: { cwd: root },
-          runtime: { node: process.version, execPath: process.execPath, sha256: digest(readFileSync(process.execPath)) } } });
+          runtime } });
       writeFileSync(approvalPath, approval);
       const before = readdirSync(join(candidate, 'ledger')).map(name => digest(readFileSync(join(candidate, 'ledger', name))));
       const output = variant === 'empty-report' ? join(base, 'verified-report') : undefined;
@@ -866,7 +893,16 @@ esac
         approvalSha256: digest(approval), bootstrapSha256: source[bootstrap] })],
       { cwd: root, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
       assert.ifError(child.error);
-      if (variant === 'empty-report') {
+      if (bindingVariant) {
+        if (variant === 'observer-binding-valid' && mode === 'formal') {
+          assert.equal(child.status, 0, child.stderr);
+          assert.deepEqual(JSON.parse(child.stdout).records, []);
+          assert.deepEqual(readdirSync(join(storeRoot, collection)).sort(), ['approval.json', 'commitments']);
+        } else {
+          assert.equal(child.status, 1, child.stdout);
+          assert.match(child.stderr, mode === 'formal' ? /Retained approval differs/ : /Only an approved formal context/);
+        }
+      } else if (variant === 'empty-report') {
         assert.equal(child.status, 0, child.stderr);
         const provenance = JSON.parse(readFileSync(join(output, 'provenance.json')));
         assert.equal(provenance.verification.mode, mode);
