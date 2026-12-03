@@ -1,3 +1,4 @@
+import { consumeQualificationRunnerInvocation } from './formal-collection.mjs';
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -55,7 +56,8 @@ export function runFormalFaultyCandidate(input, adapters) {
   return runFormalFaultScenario(input, adapters);
 }
 
-export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, frozen, accountEvidence, producerHandoff }, adapters, postRollout) {
+export async function runFormalFaultScenario(input, adapters, postRollout) {
+  const { arm, trialId, evidenceRoot, frozen, accountEvidence, producerHandoff } = input;
   const scenario = postRollout ? 'S3' : 'S2';
   const url = typeof frozen?.proxyUrl === 'string' ? URL.parse(frozen.proxyUrl) : null;
   if (!['H', 'C'].includes(arm) || !identifier(trialId) || !evidenceRoot ||
@@ -67,7 +69,10 @@ export async function runFormalFaultScenario({ arm, trialId, evidenceRoot, froze
   }
   const environment = { project: frozen.project, proxyUrl: url.href,
     stableConfigSha256: frozen.stableConfigSha256, environmentFingerprint: frozen.environmentFingerprint };
-  if (accountEvidence && !adapters) throw new Error('Accounted production dispatch is locked');
+  if (input.invocationAuthority !== undefined && (!accountEvidence || adapters)) {
+    throw new Error('Live runner authority cannot be used with fixtures or without accountability');
+  }
+  if (accountEvidence && !adapters) consumeQualificationRunnerInvocation(input, scenario);
   const baseOps = adapters ?? faultyCandidateAdapters(environment, postRollout?.faultBudget);
   const accounting = accountEvidence && accountRunnerEvidence(baseOps, scenario, trialId, producerHandoff);
   const ops = accounting ? accounting.ops : baseOps;

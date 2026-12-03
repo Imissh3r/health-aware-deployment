@@ -85,7 +85,7 @@ export function verifyExecutableClosure({ root, source, requiredPaths, revision,
 
 // The separately selected approval file is authenticated by its raw digest
 // before decoding. The operator verifies the Node and bootstrap bytes first.
-export async function openApprovedCollection({ approvalPath, approvalSha256, bootstrapSha256, candidate, root, substitute, relocatedCandidate, executeQualification = false, syntheticQualification }) {
+export async function openApprovedCollection({ approvalPath, approvalSha256, bootstrapSha256, candidate, root, substitute, relocatedCandidate, executeQualification = false, syntheticQualification, grantPath, grantSha256 }) {
   requireCondition(isDigest(bootstrapSha256) && sha256(readPinned(bootstrapFile)) === bootstrapSha256 &&
     join(root, bootstrapPath) === bootstrapFile, 'Separately expected bootstrap bytes or location differ');
   const readRoot = relocatedCandidate ?? candidate;
@@ -160,14 +160,28 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     fields.push('exerciseMode');
   }
   let qualification;
-  if (strict.qualificationExecution !== undefined) {
+  let selectedGrant;
+  const detachedGrant = grantPath !== undefined || grantSha256 !== undefined;
+  if (detachedGrant) {
+    requireCondition(executeQualification && strict.qualificationExecution === undefined && scopeId(strict.collection) &&
+      isDigest(grantSha256) && grantPath === join(strict.commitmentRoot, strict.collection, 'grant-' + grantSha256 + '.json'),
+    'Expected independently selected retained grant path and digest');
+    const { parseRecord, readVerified } = await import('./provenance-records.mjs');
+    const bytes = readVerified(strict.commitmentRoot, strict.collection + '/grant-' + grantSha256 + '.json');
+    requireCondition(sha256(bytes) === grantSha256, 'Retained qualification grant bytes differ');
+    selectedGrant = parseRecord(bytes);
+  }
+  if (selectedGrant || strict.qualificationExecution !== undefined) {
     const { canonical, verifiedPath } = await import('./provenance-records.mjs');
     const { validateObserverBinding } = await import('./production-database-observation.mjs');
-    const grant = strict.qualificationExecution;
+    const grant = selectedGrant ?? strict.qualificationExecution;
     const isolated = Boolean(syntheticQualification);
     requireCondition(strict.mode === 'qualification' && !substitute && relocatedCandidate === undefined &&
-      exactKeys(grant, 'schema kind operator repository project collection commitmentRoot sourceSha256 manifestSha256 trialId driverRunId e5 pre post') &&
-      grant.schema === 'qualification-execution/v1' && scopeId(grant.operator) &&
+      exactKeys(grant, 'schema kind operator repository project collection commitmentRoot sourceSha256 manifestSha256 trialId driverRunId e5 pre post' +
+        (detachedGrant ? ' approvalId expectedHead scenario arm' : '')) &&
+      grant.schema === (detachedGrant ? 'qualification-execution/v2' : 'qualification-execution/v1') &&
+      (detachedGrant ? (grant.approvalId === strict.approvalId && grant.expectedHead === strict.expectedHead) :
+        (!executeQualification || isolated)) && scopeId(grant.operator) &&
       grant.kind === (isolated ? 'isolated-test' : 'operator') &&
       (isolated ? [root, candidate, approvalPath, strict.commitmentRoot].every(insideTemporary) : root === comparison) &&
       grant.repository === root && grant.collection === candidate && grant.commitmentRoot === strict.commitmentRoot &&
@@ -179,7 +193,8 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     verifiedPath(candidate);
     verifiedPath(strict.commitmentRoot);
     const arms = wrapper.manifest.arms;
-    requireCondition(Array.isArray(arms) && arms.some(arm => arm.trialId === grant.trialId && arm.driverRunId === grant.driverRunId),
+    requireCondition(Array.isArray(arms) && arms.some(arm => arm.trialId === grant.trialId && arm.driverRunId === grant.driverRunId &&
+      (!detachedGrant || (grant.scenario === arm.scenario && grant.arm === arm.arm))),
       'Qualification assignment differs from manifest');
     const e5 = grant.e5;
     requireCondition(exactKeys(e5, 'schema operator status repository project registeredRoots recordSha256 trialId') &&
@@ -209,7 +224,7 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
       canonical(grant.pre.expected).equals(canonical(grant.post.expected)) &&
       grant.pre.executionUser === grant.post.executionUser, 'Qualification observation phases overlap or disagree');
     if (executeQualification) qualification = grant;
-    fields.push('qualificationExecution');
+    if (!detachedGrant) fields.push('qualificationExecution');
   }
   requireCondition(!executeQualification || qualification, 'Explicit qualification execution authorization required');
   const fixtureKeys = ['run', 'launch', 'runtime', 'now', 'bootIdentity', 'metadata'];
@@ -255,7 +270,9 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     exerciseMode: approval.exerciseMode, reviewers: Object.freeze(strict.reviewers ?? []), observerDigest: (qualification?.pre ?? strict.qualificationExecution?.pre ?? strict.productionObserver)?.observerDigest ??
       approval.execution.source['tools/experiments/rehearsal-environment.mjs'], git: strict.execution.git,
     contractSha256: strict.contractSha256, sourceRevision: approval.execution.revision,
-    productionObserver: freeze(strict.productionObserver), qualification: freeze(qualification), syntheticQualification: synthetic,
+    productionObserver: freeze(strict.productionObserver), qualification: freeze(qualification), qualificationGrantSha256: detachedGrant ? grantSha256 : undefined,
+    approvalId: strict.approvalId, commitmentRoot: strict.commitmentRoot, collection: strict.collection,
+    syntheticQualification: synthetic,
     observerRecordRoot: join(strict.commitmentRoot, strict.collection), substitute }));
   const { openVerifiedCollection } = await import('./formal-collection.mjs');
   const collection = await openVerifiedCollection(readRoot, context);
@@ -269,15 +286,16 @@ export async function inspectApprovedCollection(input) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [approvalPath, approvalSha256, candidate, bootstrapSha256, ...extra] = process.argv.slice(2);
-  const executeQualification = extra.length === 1 && extra[0] === '--qualification';
+  const executeQualification = extra.length === 3 && extra[0] === '--qualification';
+  const [, grantPath, grantSha256] = extra;
   if (!approvalPath || !approvalSha256 || !candidate || !bootstrapSha256 || (extra.length && !executeQualification)) {
-    throw new Error('Usage: verified-collection-bootstrap.mjs APPROVAL_FILE APPROVAL_SHA256 CANDIDATE BOOTSTRAP_SHA256');
+    throw new Error('Usage: verified-collection-bootstrap.mjs APPROVAL_FILE APPROVAL_SHA256 CANDIDATE BOOTSTRAP_SHA256 [--qualification GRANT_FILE GRANT_SHA256]');
   }
   // Finish bootstrap module evaluation before loading its coordinator consumer.
   setImmediate(async () => {
     try {
       const collection = await openApprovedCollection({
-        approvalPath, approvalSha256, candidate, bootstrapSha256, root: process.cwd(), executeQualification
+        approvalPath, approvalSha256, candidate, bootstrapSha256, root: process.cwd(), executeQualification, grantPath, grantSha256
       });
       const result = executeQualification ? await collection.runNext() : collection.inspect();
       console.log(JSON.stringify(result));

@@ -204,7 +204,8 @@ function transition(state, event, manifest, evidenceRoot) {
     case 'dispatch_intent':
       requireCondition(state.block?.start && !state.block.dispatch && !state.block.error &&
         event.trialId === state.block.start.trial.trialId &&
-        event.startedAt === state.block.start.sequence && matches(hexDigest, event.admissionId),
+        event.startedAt === state.block.start.sequence && matches(hexDigest, event.admissionId) &&
+        event.qualificationGrantSha256 === state.block.start.qualificationGrantSha256,
       'Conflicting dispatch intent');
       state.block.dispatch = event;
       break;
@@ -220,6 +221,8 @@ function transition(state, event, manifest, evidenceRoot) {
     case 'preflight_blocked':
       requireCondition(current.status === 'planned' && isDeepStrictEqual(event.trial, trial) &&
         event.evidencePath === join(evidenceRoot, trial.trialId), 'Conflicting arm start or preflight record');
+      requireCondition(event.qualificationGrantSha256 === undefined ||
+        (event.mode === 'qualification' && matches(hexDigest, event.qualificationGrantSha256)), 'Invalid qualification grant binding');
       if (event.type === 'start') {
         requireCondition(Number.isSafeInteger(event.pid) && event.pid > 0 && present(event.host), 'Invalid start owner');
         state.block = { status: 'interrupted_or_unresolved', trial, start: event,
@@ -318,6 +321,22 @@ export function openCollection(directory, options = {}) {
   return openCollectionInternal(directory, options);
 }
 
+const runnerInvocations = new WeakMap();
+
+// Called synchronously at the real runner boundary. Only the verified
+// coordinator can insert a live entry, and that entry can be consumed once.
+export function consumeQualificationRunnerInvocation(input, scenario) {
+  const bound = runnerInvocations.get(input.invocationAuthority);
+  requireCondition(bound?.mode === 'qualification' && matches(hexDigest, bound.grantSha256) &&
+    matches(hexDigest, bound.dispatch.intentId) && bound.dispatch.trialId === bound.trialId &&
+    bound.scenario === scenario &&
+    bound.arm === input.arm && bound.trialId === input.trialId &&
+    bound.driverRunId === input.trialId + '-driver' && bound.evidenceRoot === input.evidenceRoot &&
+    bound.handoff === input.producerHandoff && bound.frozen === input.frozen,
+  'Accounted production dispatch is locked without an exact live runner invocation');
+  runnerInvocations.delete(input.invocationAuthority);
+}
+
 export function checkQualificationInvocation({ mode, authority, qualification, trial, intent, start, head, invoked }) {
   requireCondition(mode === 'qualification' && authority?.qualification === qualification &&
     qualification?.trialId === trial.trialId && qualification.driverRunId === trial.driverRunId &&
@@ -370,10 +389,24 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       const attempts = new Set();
       const challenges = new Set();
       for (const event of snapshot.events) {
+        let approvedObserver = authority.observerDigest;
+        if (['start', 'preflight_blocked'].includes(event.type) && event.qualificationGrantSha256) {
+          const grantBytes = readVerified(authority.commitmentRoot,
+            authority.collection + '/grant-' + event.qualificationGrantSha256 + '.json');
+          const grant = parseRecord(grantBytes);
+          const commitment = retained.chain.find(item => item.record.kind === (event.type === 'start' ? 'admission' : 'blocked') &&
+            item.record.associated === digest(snapshot.bytes[event.sequence - 1]));
+          requireCondition(digest(grantBytes) === event.qualificationGrantSha256 &&
+            grant.approvalId === authority.approvalId && grant.collection === authority.logicalRoot &&
+            grant.manifestSha256 === authority.manifestSha256 && grant.expectedHead === commitment?.record.predecessor &&
+            ['trialId', 'driverRunId', 'scenario', 'arm'].every(key => grant[key] === event.trial[key]),
+          'Committed qualification grant association differs');
+          approvedObserver = grant.pre.observerDigest;
+        }
         if (['pair_decision', 'reconcile'].includes(event.type)) {
           requireCondition(event.reviewSha256 === reviewDigest(event, snapshot), 'Committed review evidence differs');
         } else if (event.type === 'preflight_blocked') {
-          validateBlockedObservation(event, event.trial, authority.observerDigest);
+          validateBlockedObservation(event, event.trial, approvedObserver);
           const { attemptId, challenge } = event.blockedObservation;
           requireCondition(!attempts.has(attemptId) && !challenges.has(challenge), 'Blocked observation was reused');
           attempts.add(attemptId);
@@ -615,6 +648,8 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
         const retained = scope.store.resolveHead(rawLedger(), head);
         requireCondition(!retained.unacknowledged, 'Unacknowledged ledger prefix');
       }
+      const grantLink = authority?.qualificationGrantSha256 ?
+        { qualificationGrantSha256: authority.qualificationGrantSha256 } : {};
       const evidencePath = join(evidenceRoot, trial.trialId);
       requireCondition(!exists(evidencePath), 'Trial evidence path already exists: ' + evidencePath);
       const run = authority?.syntheticQualification ? authority.syntheticQualification.run :
@@ -666,7 +701,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       } catch (error) {
         const failure = scope && blockedObservation({ trial, challenge,
           observer: authority?.observerDigest ?? 'legacy-synthetic-adapter', stage, completedChecks, error });
-        const blocked = append(snapshot, { type: 'preflight_blocked', trial, evidencePath,
+        const blocked = append(snapshot, { type: 'preflight_blocked', trial, evidencePath, ...grantLink,
           reason: scope ? (verifiedMode ? 'Production observation failed or unresolved' : 'Fixture observation failed or unresolved') : String(error.message ?? error),
           ...(scope && { observationAttempt: challenge, blockedObservation: failure,
             observerUnresolved: failure.termination === 'unresolved' }) });
@@ -686,7 +721,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
         publishOnce(root, 'observation-' + observationId + '.json', canonical(observation));
       }
       const start = append(snapshot, { type: 'start', trial, evidencePath, pid: process.pid, host: hostname(),
-        ...(scope && { observationId }) });
+        ...grantLink, ...(scope && { observationId }) });
       const key = join(root, trial.trialId);
       active.add(key);
       let outcome;
@@ -716,9 +751,20 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
             const sample = scope.invocationSample(observation);
             gate = dispatchGate(observationId, digest(bytes.at(-2)), permittedIntent, sample);
           }
-          return run({ arm: trial.arm, trialId: trial.trialId, evidenceRoot,
-            ...(scope && { accountEvidence: true, producerHandoff: accounting.handoff }),
-            frozen: { project, proxyUrl, stableConfigSha256, environmentFingerprint } });
+          const settings = Object.freeze({ project, proxyUrl, stableConfigSha256, environmentFingerprint });
+          const input = { arm: trial.arm, trialId: trial.trialId, evidenceRoot,
+            ...(scope && { accountEvidence: true, producerHandoff: accounting.handoff }), frozen: settings };
+          if (verifiedMode && !authority.syntheticQualification) {
+            requireCondition(authority.qualificationGrantSha256, 'Missing immutable runner grant');
+            const token = Object.freeze({});
+            runnerInvocations.set(token, { mode, scenario: trial.scenario, arm: trial.arm, trialId: trial.trialId,
+              driverRunId: trial.driverRunId, evidenceRoot, handoff: accounting.handoff, frozen: settings,
+              grantSha256: authority.qualificationGrantSha256, dispatch: gate });
+            input.invocationAuthority = token;
+            // The real runner consumes its token synchronously, before it can create producers.
+            try { return run(input); } finally { runnerInvocations.delete(token); }
+          }
+          return run(input);
         };
         let result;
         if (scope) {
@@ -747,7 +793,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
               return retained.head;
             },
             appendIntent: admissionId => append(load(), { type: 'dispatch_intent', trialId: trial.trialId,
-              startedAt: start.sequence, admissionId }),
+              startedAt: start.sequence, admissionId, ...grantLink }),
             finalSample: () => scope.finalSample(observation),
             recordGate: (sample, intent) => {
               if (verifiedMode) permittedIntent = intent;
@@ -781,7 +827,9 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           requireCondition(!verifiedMode || accountable, 'Missing accountable qualification producer evidence');
           const stagedLinks = join(root, 'controller-evidence');
           const index = accountable ? sealRunnerEvidence({ result, root, prefix, trial,
-            linked: exists(stagedLinks) ? stagedLinks : undefined,
+            linked: verifiedMode && !authority.syntheticQualification ? join(repo, 'deployments') :
+              exists(stagedLinks) ? stagedLinks : undefined,
+            settledControllerSource: Boolean(verifiedMode && authority.qualificationGrantSha256),
             postArm: runnerEvidenceQuiescent(result)
               ? await postArmEvidence(scope.postObserve, observation, { fixture: mode === 'fixture', dispatchAt: gate.sample.at }) : undefined }) : fixtureArtifactIndex(root, prefix, trial);
           artifactIndexId = indexIdentity(index);

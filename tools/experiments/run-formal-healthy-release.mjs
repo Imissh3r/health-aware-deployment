@@ -1,3 +1,4 @@
+import { consumeQualificationRunnerInvocation } from './formal-collection.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -153,7 +154,8 @@ export function readWorkload(directory, runId, readBytes = path => readFileSync(
  * frozen supplies { project, proxyUrl, stableConfigSha256, environmentFingerprint }.
  * The optional second argument supplies offline adapters for deterministic tests.
  */
-export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, frozen, accountEvidence, producerHandoff }, adapters) {
+export async function runFormalHealthyRelease(input, adapters) {
+  const { arm, trialId, evidenceRoot, frozen, accountEvidence, producerHandoff } = input;
   if (!['H', 'C'].includes(arm) || !safeName(trialId) || !evidenceRoot ||
       !safeName(frozen?.project) || typeof frozen.environmentFingerprint !== 'string' || !frozen.environmentFingerprint ||
       !/^[a-f0-9]{64}$/.test(frozen.stableConfigSha256 ?? '')) {
@@ -166,7 +168,10 @@ export async function runFormalHealthyRelease({ arm, trialId, evidenceRoot, froz
     project: frozen.project, proxyUrl: url.href, stableConfigSha256: frozen.stableConfigSha256,
     environmentFingerprint: frozen.environmentFingerprint
   };
-  if (accountEvidence && !adapters) throw new Error('Accounted production dispatch is locked');
+  if (input.invocationAuthority !== undefined && (!accountEvidence || adapters)) {
+    throw new Error('Live runner authority cannot be used with fixtures or without accountability');
+  }
+  if (accountEvidence && !adapters) consumeQualificationRunnerInvocation(input, 'S1');
   const baseOps = adapters ?? liveAdapters(environment);
   const accounting = accountEvidence && accountRunnerEvidence(baseOps, 'S1', trialId, producerHandoff);
   const ops = accounting ? accounting.ops : baseOps;

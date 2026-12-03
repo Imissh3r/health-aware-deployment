@@ -778,3 +778,46 @@ test('approved runner branch S1 rejects substituted monitor timing ownership in 
   assert.equal(result.status, 1, result.stdout);
   assert.match(result.stderr, /s1_monitor_timing_source_required/);
 });
+
+test('D6 actual S1 and S3 entries deny missing and counterfeit live authority before creating evidence', async t => {
+  const { runFormalPostRolloutDegradation } = await import('./run-formal-post-rollout-degradation.mjs');
+  const directory = await mkdtemp(join(tmpdir(), 'd6-runner-denial-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const input = { arm: 'H', trialId: 'd6-denial', evidenceRoot: directory, frozen, accountEvidence: true };
+  for (const runner of [runFormalHealthyRelease, runFormalPostRolloutDegradation]) {
+    await assert.rejects(runner(input), /Accounted production dispatch is locked/);
+    for (const mode of ['formal', 'fixture', 'qualification']) {
+      const invocationAuthority = Object.freeze({ mode, trialId: input.trialId, arm: input.arm });
+      await assert.rejects(runner({ ...input, invocationAuthority }), /exact live runner invocation/);
+      await assert.rejects(runner({ ...input, invocationAuthority, arm: 'C' }), /exact live runner invocation/);
+    }
+  }
+  assert.deepEqual(readdirSync(directory), []);
+});
+
+test('D6 settled linkage stages exact controller bytes and preserves partial evidence on unsafe input', async t => {
+  for (const problem of [null, 'extra', 'missing', 'alias', 'wrong-id', 'changed-stable', 'conflict', 'unsettled']) {
+    const { summary } = await fixture(t, { arm: 'C', accountEvidence: true,
+      ...(problem === 'unsettled' && { deploymentTimeout: true }) });
+    const root = dirname(summary.directory);
+    const linked = join(root, 'linked');
+    const target = join(linked, owner.deployment_id);
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, 'deployment.json'), JSON.stringify({ deployment_id: problem === 'wrong-id' ? 'wrong' : owner.deployment_id }));
+    writeFileSync(join(target, 'previous-nginx.conf'), problem === 'changed-stable' ? 'other' : 'stable configuration');
+    if (problem !== 'missing') writeFileSync(join(target, 'candidate-nginx.conf'), 'candidate configuration');
+    if (problem === 'extra') writeFileSync(join(target, 'unrelated'), 'other');
+    if (problem === 'alias') fs.linkSync(join(target, 'previous-nginx.conf'), join(root, 'alias'));
+    if (problem === 'conflict') writeFileSync(join(summary.directory, 'controller-deployment.json'), 'occupied');
+    const index = sealRunnerEvidence({ result: summary, root, prefix: 'trial', settledControllerSource: true,
+      trial: { trialId: summary.trialId, driverRunId: summary.runId, scenario: summary.scenario, arm: summary.arm },
+      linked, postArm: { fixture: true } });
+    assert.equal(index.disposition, problem ? 'partial' : 'complete', String(problem));
+    if (problem === 'conflict') assert.equal(readFileSync(join(summary.directory, 'controller-deployment.json'), 'utf8'), 'occupied');
+    if (!problem) {
+      await rm(linked, { recursive: true });
+      assert.equal(verifyRunnerSeal(index, { collection: root }, 'trial')
+        .get('collection:trial/controller-candidate-nginx.conf').toString(), 'candidate configuration');
+    }
+  }
+});

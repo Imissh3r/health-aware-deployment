@@ -264,7 +264,7 @@ function syncScope(root, relative, directory = false) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-export function sealRunnerEvidence({ result, root, prefix, trial, linked, postArm }) {
+export function sealRunnerEvidence({ result, root, prefix, trial, linked, postArm, settledControllerSource = false }) {
   const report = runnerReports.get(result);
   insist(report && report.trialId === trial.trialId && report.scenario === trial.scenario &&
     result.arm === trial.arm, 'Missing accountable runner evidence');
@@ -316,36 +316,61 @@ export function sealRunnerEvidence({ result, root, prefix, trial, linked, postAr
   }
   obligation('reset', occurred('reset_verified'), [], preflightStopped);
   if (!preflightStopped && result.reset?.status !== 'verified') states.ownership_settlement = 'uncertain';
-  const deployment = events.find(event => event.event === 'deployment_returned')?.outcome;
-  if (deployment?.deployment_id) {
+  const deployments = events.filter(event => event.event === 'deployment_returned');
+  const deployment = deployments[0]?.outcome;
+  if (settledControllerSource && deployments.length > 1) {
+    states.linked_controller_writer = 'uncertain';
+  } else if (deployment?.deployment_id) {
     if (!linked || !report.settled || Object.values(states).some(state => state === 'pending' || state === 'uncertain')) {
       states.linked_controller_writer = 'uncertain';
     } else {
       const id = deployment.deployment_id;
-      insist(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id), 'Unsafe linked deployment identity');
-      const originals = [];
-      for (const name of ['deployment.json', 'previous-nginx.conf', 'candidate-nginx.conf']) {
-        try {
-          originals.push([name, captureArtifact({ controller: linked }, 'controller', id + '/' + name)]);
-        } catch (error) {
-          if (error.code !== 'ENOENT') throw error;
-          missing.push('controller:' + id + '/' + name);
+      const names = ['deployment.json', 'previous-nginx.conf', 'candidate-nginx.conf'];
+      const copyLinked = () => {
+        insist(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id), 'Unsafe linked deployment identity');
+        const checkInventory = () => insist(canonical(readdirSync(verifiedPath(linked, id)).sort()).equals(
+          canonical([...names].sort())), 'Unexpected linked controller inventory');
+        if (settledControllerSource) {
+          insist(deployments.length === 1 && runnerEvidenceQuiescent(result) &&
+            byRole('controller').length === 1, 'Controller evidence lacks a unique settled producer');
+          checkInventory();
         }
-      }
-      if (missing.length) states.linked_controller_writer = 'uncertain';
-      else {
+        const originals = [];
+        for (const name of names) {
+          try {
+            originals.push([name, captureArtifact({ controller: linked }, 'controller', id + '/' + name)]);
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+            missing.push('controller:' + id + '/' + name);
+          }
+        }
+        if (missing.length) return false;
         for (const [name, original] of originals) {
           if (name === 'deployment.json') insist(JSON.parse(original.bytes).deployment_id === id, 'Linked deployment differs');
           if (name === 'previous-nginx.conf') insist(digest(original.bytes) === events[0].frozen.stableConfigSha256,
             'Linked stable configuration differs');
+          if (settledControllerSource) {
+            insist(readVerified(linked, id + '/' + name).equals(original.bytes), 'Settled controller source changed');
+          }
+        }
+        if (settledControllerSource) checkInventory();
+        for (const [name, original] of originals) {
           const target = scoped('controller-' + name);
           publishOnce(root, target, original.bytes);
-          const copy = captureArtifact({ collection: root }, 'collection', target).ref;
-          linkedArtifacts.push({ source: original.ref, snapshot: copy });
           files.push(target);
+          const copy = captureArtifact({ collection: root }, 'collection', target).ref;
+          insist(copy.size === original.ref.size && copy.sha256 === original.ref.sha256, 'Linked controller copy differs');
+          linkedArtifacts.push({ source: original.ref, snapshot: copy });
         }
-        states.linked_controller_writer = 'closed';
-      }
+        return true;
+      };
+      if (settledControllerSource) {
+        try {
+          states.linked_controller_writer = copyLinked() ? 'closed' : 'uncertain';
+        } catch {
+          states.linked_controller_writer = 'uncertain';
+        }
+      } else states.linked_controller_writer = copyLinked() ? 'closed' : 'uncertain';
     }
   } else if (noDeployment || deployment?.status) states.linked_controller_writer = 'not_started';
   else states.linked_controller_writer = 'uncertain';
