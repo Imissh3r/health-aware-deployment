@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -245,4 +246,39 @@ test('a durable start alone blocks replay when terminal publication fails', asyn
   assert.equal(reopened.reconcile(reconciliation).outcome.validity.status, 'valid');
   assert.equal(reopened.inspect().trial.position, 2);
   assert.equal(calls.length, 1);
+});
+
+test('collection publication preserves exact manifest and ledger bytes', async t => {
+  const { directory, manifest, collection } = fixture(t, {
+    verifyEnvironment: () => { throw new Error('synthetic preflight refusal'); }
+  });
+  const manifestBytes = Buffer.from(JSON.stringify({ mode: 'fixture', manifest }, null, 2) + '\n');
+  assert.deepEqual(readFileSync(join(directory, 'manifest.json')), manifestBytes);
+  const result = await collection.runNext();
+  assert.equal(result.type, 'preflight_blocked');
+  assert.deepEqual(readFileSync(join(directory, 'ledger/000001.json')),
+    Buffer.from(JSON.stringify(result, null, 2) + '\n'));
+});
+
+test('failure of the second ledger directory sync refuses publication success and runner dispatch', async t => {
+  const { directory, collection, calls } = fixture(t);
+  const original = fs.fsyncSync;
+  let directorySyncs = 0;
+  fs.fsyncSync = fd => {
+    if (fs.readlinkSync('/proc/self/fd/' + fd) === join(directory, 'ledger') && ++directorySyncs === 2) {
+      throw Object.assign(new Error('synthetic second ledger directory sync failure'), { code: 'EIO' });
+    }
+    return original(fd);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(collection.runNext(), /second ledger directory sync failure/);
+  } finally {
+    fs.fsyncSync = original;
+    syncBuiltinESMExports();
+  }
+  assert.equal(directorySyncs, 2);
+  assert.equal(calls.length, 0);
+  assert.equal(collection.inspect().status, 'interrupted_or_unresolved');
+  await assert.rejects(collection.runNext(), /No eligible arm/);
 });

@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, realpathSync, unlinkSync, writeFileSync
+  closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
+  readdirSync, realpathSync
 } from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { canonical, digest, identity, parseRecord, publishOnce, readVerified } from './provenance-records.mjs';
@@ -136,23 +136,9 @@ function sync(path) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-// Publish only complete files. A competing writer cannot replace an existing event.
 function publish(path, value) {
-  const directory = dirname(path);
-  const temporary = join(directory, '.pending-' + randomUUID());
-  const fd = openSync(temporary, 'wx', 0o600);
-  try {
-    try {
-      writeFileSync(fd, JSON.stringify(value, null, 2) + '\n');
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    linkSync(temporary, path);
-    sync(directory);
-  } finally {
-    unlinkSync(temporary);
-  }
+  const target = resolve(path);
+  publishOnce(dirname(target), basename(target), Buffer.from(JSON.stringify(value, null, 2) + '\n'));
 }
 
 export function initializeCollection(directory, manifest, { mode = 'formal' } = {}) {
