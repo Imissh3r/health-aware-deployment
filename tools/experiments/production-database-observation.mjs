@@ -17,6 +17,10 @@ const windowNs = 60_000_000_000n;
 
 export function validateProductionObserver(binding, { mode, assignments, source, relocated, substitute }) {
   insist(mode === 'formal' && !relocated && !substitute, 'Only an approved formal context may bind a production observer');
+  validateObserverBinding(binding, assignments, source);
+}
+
+export function validateObserverBinding(binding, assignments, source) {
   insist(keys(binding, 'schema attemptId challenge trialId driverRunId session issued expires epoch environmentSha256 observerDigest placement runtime executionUser expected') &&
     binding.schema === 'production-database-observation/v1' &&
     [binding.attemptId, binding.challenge, binding.trialId, binding.driverRunId, binding.session].every(isId) &&
@@ -87,7 +91,7 @@ export function createProductionObservation(binding, {
   launch, runtime, retain, claim, release, finalContinuity, onEnvironment, metadata, bootIdentity, now, schedule, unschedule
 }) {
   let consumed = false;
-  return async (trial, challenge) => {
+  return async (trial, challenge, signal) => {
     insist(!consumed, 'Observer approval already consumed');
     consumed = true;
     const { attemptId, observerDigest, session, expected, executionUser, runtime: approvedRuntime } = binding;
@@ -97,6 +101,7 @@ export function createProductionObservation(binding, {
     insist(await bootIdentity() === approvedRuntime.bootId &&
       now() >= BigInt(binding.issued) && now() <= BigInt(binding.expires), 'Observer approval is stale or from another boot');
     const checkWindow = () => {
+      insist(!signal?.aborted, 'Observation phase is closed');
       const current = now();
       insist(current >= BigInt(binding.issued) && current <= BigInt(binding.expires),
         'Observer approval is stale or not yet valid');
@@ -149,6 +154,7 @@ export function createProductionObservation(binding, {
     verifyEnvironmentEpoch(result);
     await finalContinuity?.(result, transcript);
     productionSample(binding, result, await bootIdentity(), now);
+    checkWindow();
     release();
     return result;
   };

@@ -1026,3 +1026,215 @@ test('C4-F03 epoch derives from material facts while allowing idle-client churn'
   assert.throws(() => verifyEnvironmentEpoch({ ...observation, database: {} }), /Malformed database/);
   assert.throws(() => verifyEnvironmentEpoch({ ...observation, hostRuntime: undefined }), /Malformed material/);
 });
+
+test('D5 qualification authority reaches only an isolated accountable sink', t => {
+  const base = temporary(t);
+  const root = join(base, 'source');
+  const source = {};
+  for (const path of executablePaths) {
+    const bytes = readFileSync(path);
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), bytes);
+    source[path] = digest(bytes);
+  }
+  const revision = 'a'.repeat(40);
+  const git = join(base, 'git-fixture');
+  writeFileSync(git, `#!/bin/sh
+case "$4 $5" in
+ "rev-parse HEAD") echo '${revision}';;
+ "status --porcelain=v1") exit 0;;
+ *) exit 2;;
+esac
+`, { mode: 0o700 });
+  const entry = join(root, 'fixture.mjs');
+  writeFileSync(entry, `
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { arch, platform } from 'node:os';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { openApprovedCollection } from './tools/experiments/verified-collection-bootstrap.mjs';
+import { initializeCollection, generateRehearsalManifest, generateCollectionManifest } from './tools/experiments/formal-collection.mjs';
+import { accountRunnerEvidence } from './tools/experiments/provenance-seal.mjs';
+import { databaseTarget } from './tools/experiments/database-observer-adapter.mjs';
+import { deriveEnvironmentEpoch } from './tools/experiments/provenance-admission.mjs';
+import { canonical, digest, identity, publishOnce } from './tools/experiments/provenance-records.mjs';
+import { ledgerPrefix, openCommitments } from './tools/experiments/provenance-receipts.mjs';
+const { root, base, source, git, revision } = JSON.parse(process.argv[2]);
+const project = 'health-aware-workflow-comparison', boot = '00000000-0000-0000-0000-000000000000';
+const runtimeSha256 = digest(readFileSync(process.execPath)), hash = 'b'.repeat(64);
+const start = '2026-12-03T00:00:00.000Z';
+const frozen = { project, proxyUrl: 'http://127.0.0.1:18080/api/work', host: 'fixture',
+  stableConfigSha256: hash, environmentFingerprint: hash, composeConfigSha256: hash,
+  composeConfigRef: 'fixture:compose', preflightRef: 'fixture:preflight', imageDigests: { db: 'sha256:' + hash } };
+const expected = { database: databaseTarget.database, oid: 42, serverVersion: '170011', systemIdentity: null,
+  postmasterStart: start, serverEncoding: 'UTF8', maxConnections: 100, defaultIsolation: 'read committed' };
+const facts = { schema: 's1-rehearsal-environment/v1', ...frozen, kernel: 'fixture', gitRevision: revision,
+  network: { name: 'fixture', id: hash, driver: 'bridge' }, composeFiles: ['a','b'],
+  tools: { node: 'fixture', docker: 'fixture', compose: 'fixture', flock: 'fixture' },
+  volume: { name: 'fixture', driver: 'local', mountpoint: '/fixture', createdAt: start },
+  services: Object.fromEntries(['app','candidate','db','nginx'].map(role => [role, { containerId: hash, imageId: 'sha256:' + hash,
+    runtime: { os: 'linux', architecture: 'amd64', startedAt: start, restartCount: 0, mounts: [], ports: [] } }])) };
+const epoch = deriveEnvironmentEpoch({ boot, facts, hostRuntime: { os: platform(), architecture: arch() },
+  database: { ...expected, readOnly: true, inRecovery: false, allowedIdleClients: 0 } });
+const environmentSha256 = identity('approved-environment', facts);
+const snapshot = { boot, clients: [], containers: ['app','candidate','db'].map(role => ({ role, running: true,
+  id: hash, image: 'sha256:' + hash, networkId: hash, started: start, restarts: 0 })) };
+const record = { ...expected, statementMs: 1500, transactionReadOnly: true, reachable: 1, inRecovery: false,
+  sessionRole: databaseTarget.role, effectiveRole: databaseTarget.role, statisticsPrivilege: true,
+  unclassifiedBackends: 0, clients: [], self: { pid: 20, datid: 42, usesysid: 16389, backendStart: start,
+    address: null, port: -1, backendType: 'client backend', state: 'active', hasTransaction: true } };
+delete record.systemIdentity;
+const placement = { docker: '/usr/bin/docker', context: 'default', endpoint: 'unix:///var/run/docker.sock',
+  psql: '/usr/bin/psql', timeout: '/usr/bin/timeout', socket: '/var/run/postgresql', port: 5432,
+  container: databaseTarget.container, image: databaseTarget.image, role: databaseTarget.role, observerOid: databaseTarget.observerOid };
+const cases = ['ok','post-absent','post-early','post-late','no-grant','fixture','formal','relabeled','relocated','root','project','assignment','e5',
+  'detached','source','head','retained','stale','boot','epoch','observer-hold','producer-hold','ownership-hold','intent-loss'];
+for (const variant of cases) {
+  const collection = 'd5-' + variant;
+  const candidate = join(root,'experiments/results',collection);
+  mkdirSync(join(root,'experiments/results'),{recursive:true});
+  const commitmentRoot = join(base,collection);
+  const mode = variant === 'fixture' || variant === 'formal' ? variant : 'qualification';
+  const manifest = mode === 'formal' ? generateCollectionManifest({ seed:'01',gitRevision:revision,frozen }) :
+    generateRehearsalManifest({ sessionId:'d5',gitRevision:revision,frozen,arms:[{scenario:'S1',arm:'H'}] });
+  const arms = manifest.arms ?? manifest.pairs.flatMap(pair=>pair.original.arms);
+  const trial = arms[0];
+  initializeCollection(candidate,manifest,{mode});
+  const manifestSha256 = digest(readFileSync(join(candidate,'manifest.json')));
+  const retained = { collection,mode,manifestSha256,environmentSha256,
+    contractSha256:source['tools/experiments/formal-evidence-contract.json'],reviewers:['fixture'],
+    configuration:Object.fromEntries(['composeConfigSha256','project','proxyUrl','stableConfigSha256'].map(key=>[key,frozen[key]])) };
+  const e5 = { schema:'e5-no-hold/v1',operator:'fixture',status:variant==='ownership-hold'?'hold':'clear',
+    repository:root,project,registeredRoots:[candidate],trialId:trial.trialId };
+  const e5Hash = digest(canonical(e5));
+  const phase = (name,issued,expires) => ({ schema:'production-database-observation/v1',
+    attemptId:name,challenge:name+'-challenge',trialId:trial.trialId,driverRunId:trial.driverRunId,session:'session',
+    environmentSha256,issued,expires,epoch:variant==='epoch'?'c'.repeat(64):epoch,observerDigest:source['tools/experiments/database-observer-adapter.mjs'],
+    placement,runtime:{bootId:boot,networkId:hash,socketInode:1,socketDevice:1,runtimeSha256},expected,executionUser:'999:999' });
+  const grant = { schema:'qualification-execution/v1',kind:'isolated-test',operator:'fixture',repository:root,project,
+    collection:candidate,commitmentRoot,sourceSha256:digest(canonical(source)),manifestSha256,trialId:trial.trialId,
+    driverRunId:trial.driverRunId,e5:{...e5,recordSha256:e5Hash},
+    pre:phase('pre','0','60000000000'),post:phase('post','120000000000','180000000000') };
+  if(variant==='root') grant.collection=base;
+  if(variant==='project') grant.project='wrong';
+  if(variant==='assignment') grant.trialId='wrong';
+  if(!['no-grant','retained'].includes(variant)) retained.qualificationExecution=grant;
+  const approvalId=identity('approval',retained);
+  mkdirSync(join(commitmentRoot,collection,'commitments'),{recursive:true});
+  publishOnce(commitmentRoot,collection+'/approval.json',canonical(retained));
+  if(variant!=='e5') publishOnce(commitmentRoot,collection+'/e5-'+e5Hash+'.json',canonical(e5));
+  if(variant==='observer-hold') publishOnce(commitmentRoot,collection+'/observer-pending.json',canonical({unresolved:true}));
+  const store=openCommitments({root:commitmentRoot,repository:root,candidate,collection,approvalId});
+  const expectedHead=store.retain({approval:approvalId,collection,kind:'genesis',count:0,sequence:1,
+    predecessor:null,prefix:ledgerPrefix([],0),associated:null,producer:'fixture',retainedAt:start},[],null).id;
+  const approval=canonical({...retained,mode:variant==='relabeled'?'formal':mode,
+    ...(variant!=='no-grant'&&{qualificationExecution:grant}),schema:'execution-approval/v1',approvalId,
+    expectedHead:variant==='head'?'0'.repeat(64):expectedHead,candidate,commitmentRoot,assignments:arms.map(a=>a.trialId),
+    execution:{git,gitSha256:digest(readFileSync(git)),revision,source:variant==='source'?{...source,'compose.yaml':hash}:source,
+      launch:{cwd:root},runtime:{execPath:process.execPath,node:process.version,sha256:runtimeSha256}}});
+  const approvalPath=join(base,collection+'.json');
+  writeFileSync(approvalPath,approval);
+  let time=variant==='stale'?61000000000n:1000n, invocations=0, launches=0;
+  const syntheticQualification = {
+    now:()=>time,bootIdentity:()=>variant==='boot'?'wrong':boot,metadata:async()=>({facts}),
+    runtime:async()=>snapshot,
+    launch(){
+      launches++;
+      assert(launches===1 ? time<60000000000n : launches===2 && time>=120000000000n);
+      const child=new EventEmitter();
+      for (const k of ['stdin','stdout','stderr']) child[k]=new EventEmitter();
+      child.kill=()=>queueMicrotask(()=>child.emit('close',null,'SIGKILL'));
+      child.stdin.destroy=()=>{child.stdin.destroyed=true;};
+      const emit=(stream,text)=>stream.emit('data',Buffer.from(text));
+      child.stdin.write=(_sql,done)=>{done();queueMicrotask(()=>{
+        emit(child.stdout,'BEGIN\\nSET\\n'+JSON.stringify(record)+'\\nROLLBACK\\n');
+        if(!(variant==='post-absent'&&launches===2)) emit(child.stderr,'D3_OBSERVER_ROLLBACK\\n');
+        else child.emit('close',0,null);
+      });};
+      child.stdin.end=done=>{done();queueMicrotask(()=>child.emit('close',0,null));};
+      queueMicrotask(()=>emit(child.stderr,'D3_OBSERVER_READY\\n'));
+      return child;
+    },
+    run({trialId,arm,evidenceRoot,producerHandoff}){
+      invocations++;
+      assert.equal(launches,1);
+      assert.deepEqual(readdirSync(join(candidate,'ledger')),['000001.json','000002.json']);
+      assert.equal(JSON.parse(readFileSync(join(candidate,'ledger/000002.json'))).type,'dispatch_intent');
+      time+=variant==='post-early'?119000000000n:variant==='post-late'?181000000000n:120000000000n;
+      const directory=join(evidenceRoot,trialId);mkdirSync(directory);
+      const result={trialId,arm,directory,scenario:trial.scenario,runId:trial.driverRunId,nextArmAllowed:false,
+        validity:{status:'invalid',issues:['synthetic']},cleanup:{status:'not_required'},reset:{status:'not_verified'}};
+      writeFileSync(join(directory,'summary.json'),JSON.stringify(result));
+      writeFileSync(join(directory,'classifier.json'),'{}');
+      writeFileSync(join(directory,'events.jsonl'),[JSON.stringify({event:'trial_started',trialId,runId:trial.driverRunId}),
+        JSON.stringify({event:'runner_error'})].join('\\n')+'\\n');
+      accountRunnerEvidence({},trial.scenario,trialId,producerHandoff).finish(result,variant!=='producer-hold');
+      return result;
+    }
+  };
+  const input={root,candidate,approvalPath,approvalSha256:variant==='detached'?hash:digest(approval),
+    bootstrapSha256:source['tools/experiments/verified-collection-bootstrap.mjs'],executeQualification:true,syntheticQualification};
+  if(variant==='relocated'){
+    input.relocatedCandidate=join(base,'relocated');
+    initializeCollection(input.relocatedCandidate,manifest,{mode});
+  }
+  const runtimeCases=['ok','post-absent','post-early','post-late','stale','boot','epoch','observer-hold','producer-hold','intent-loss'];
+  if(!runtimeCases.includes(variant)){
+    await assert.rejects(openApprovedCollection(input));
+  }else{
+    const c=await openApprovedCollection(input);
+    if(variant==='intent-loss'){
+      const ledger = join(candidate,'ledger');
+      const eventCommon={mode,manifestHash:digest(JSON.stringify({mode,manifest})),recordedAt:start};
+      const startRecord=canonical({ ...eventCommon,type:'start',sequence:1,trial,pid:process.pid,host:'fixture',
+        evidencePath:join(candidate,'qualification-evidence',trial.trialId) });
+      publishOnce(ledger,'000001.json',startRecord);
+      const admission=store.retain({approval:approvalId,collection,kind:'admission',count:1,sequence:2,
+        predecessor:expectedHead,prefix:ledgerPrefix([startRecord],1),associated:digest(startRecord),
+        producer:'fixture',retainedAt:start},[startRecord],expectedHead).id;
+      publishOnce(ledger,'000002.json',canonical({...eventCommon,type:'dispatch_intent',sequence:2,
+        trialId:trial.trialId,startedAt:1,admissionId:admission}));
+      await assert.rejects(c.runNext(),/head differs/);
+      const reopenedApproval=canonical({...JSON.parse(approval),expectedHead:admission});
+      const reopenedPath=join(base,'reopened.json');
+      writeFileSync(reopenedPath,reopenedApproval);
+      await assert.rejects(openApprovedCollection({...input,approvalPath:reopenedPath,
+        approvalSha256:digest(reopenedApproval)}),/Unacknowledged production ledger prefix/);
+    }else if(['ok','post-absent','post-early','post-late','producer-hold'].includes(variant)){
+      const result=await c.runNext();
+      assert.equal(result.type,'outcome',JSON.stringify(result));
+      assert.equal(result.sealDisposition,variant==='ok'?'complete':'partial');
+      assert.equal(invocations,1);
+      assert.equal(launches,['producer-hold','post-early','post-late'].includes(variant)?1:2);
+      if(variant==='post-absent') assert(readdirSync(join(commitmentRoot,collection)).includes('observer-pending.json'));
+      await assert.rejects(async()=> (await openApprovedCollection(input)).runNext(),/head differs|No eligible/);
+      assert.equal(invocations,1);
+    }else{
+      assert.equal((await c.runNext()).type,'preflight_blocked');
+    }
+  }
+  if(!['ok','post-absent','post-early','post-late','producer-hold'].includes(variant)) assert.equal(invocations,0);
+  console.log(JSON.stringify({variant,invocations,launches}));
+}
+`);
+  const child = spawnSync(process.execPath, [entry, JSON.stringify({ root, base, source, git, revision })],
+    { cwd: root, env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 15000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stdout + child.stderr);
+  const rows = child.stdout.trim().split('\n').map(JSON.parse);
+  assert.equal(rows.length, 24);
+  for (const row of rows) t.diagnostic(JSON.stringify(row));
+});
+
+test('D5 final invocation gate rejects formal mode and an already used qualification permit independently', async () => {
+  const { checkQualificationInvocation } = await import('./formal-collection.mjs');
+  const trial = { trialId: 'trial', driverRunId: 'driver' };
+  const qualification = { ...trial };
+  const scope = { authority: { qualification }, qualification, trial, head: 'head', start: { sequence: 1 },
+    intent: { type: 'dispatch_intent', trialId: trial.trialId, startedAt: 1, admissionId: 'head' }, invoked: false };
+  assert.throws(() => checkQualificationInvocation({ ...scope, mode: 'formal' }), /unconditionally locked/);
+  assert.throws(() => checkQualificationInvocation({ ...scope, mode: 'qualification', invoked: true }), /live permit/);
+  assert.throws(() => checkQualificationInvocation({ ...scope, mode: 'qualification', intent: null }), /live permit/);
+  assert.doesNotThrow(() => checkQualificationInvocation({ ...scope, mode: 'qualification' }));
+});

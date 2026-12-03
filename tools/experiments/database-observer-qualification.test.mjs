@@ -492,3 +492,12 @@ test('D3.4 database failure retains the verified environment stage', async () =>
     return error instanceof ObservationUnresolved;
   });
 });
+
+test('D5 closing the phase before dispatch cannot launch a client or release its unresolved claim', async () => {
+  const phase = new AbortController();
+  const x = productionFixture({ onEnvironment: () => phase.abort() });
+  await assert.rejects(x.observation()(x.trial, x.challenge, phase.signal), ObservationUnresolved);
+  assert.equal(x.f.stats().launched, 0);
+  assert.equal(x.pending(), true);
+  await assert.rejects(x.observation()(x.trial, x.challenge), /pending/);
+});

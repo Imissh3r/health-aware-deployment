@@ -318,6 +318,14 @@ export function openCollection(directory, options = {}) {
   return openCollectionInternal(directory, options);
 }
 
+export function checkQualificationInvocation({ mode, authority, qualification, trial, intent, start, head, invoked }) {
+  requireCondition(mode === 'qualification' && authority?.qualification === qualification &&
+    qualification?.trialId === trial.trialId && qualification.driverRunId === trial.driverRunId &&
+    intent?.type === 'dispatch_intent' && intent.trialId === trial.trialId &&
+    intent.startedAt === start.sequence && intent.admissionId === head && !invoked,
+  'Real-runner dispatch is unconditionally locked without exact qualification and live permit');
+}
+
 export async function openVerifiedCollection(directory, executionContext) {
   const { verifiedExecutionScope } = await import('./verified-collection-bootstrap.mjs');
   const authority = verifiedExecutionScope(executionContext);
@@ -502,11 +510,13 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
 
     async runNext() {
       requireCondition(!verifiedLedger, 'Verified ledger snapshot is read-only');
+      const qualification = authority?.qualification;
       if (verifiedMode) {
         requireCondition(authority, 'Formal execution requires verified provenance admission');
         checkAuthority(load());
-        // This is a code-level operational boundary. It has no runtime override.
-        throw new Error('Production dispatch is locked pending separate operational authorization');
+        if (mode !== 'qualification' || !qualification) {
+          throw new Error('Production dispatch is locked pending separate operational authorization');
+        }
       }
       requireCondition(mode !== 'rehearsal' || expectedMode === 'rehearsal', 'Explicit rehearsal execution mode is required');
       const snapshot = load();
@@ -519,53 +529,77 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       let stage = 'environment';
       const completedChecks = [];
       if (verifiedMode) {
-        productionBinding = authority.productionObserver;
-        requireCondition(mode === 'formal' && productionBinding, 'Fresh verified production observer approval required');
+        requireCondition(mode === 'qualification' && qualification &&
+          qualification.trialId === trial.trialId && qualification.driverRunId === trial.driverRunId,
+        'Qualification grant differs from the next assignment');
+        productionBinding = qualification.pre;
         const { createProductionObservation, productionObservationClaim, productionSample } = await import('./production-database-observation.mjs');
         const { verifiedObserverTransport } = await import('./database-observer-qualification.mjs');
         const { observeRehearsalEnvironment } = await import('./rehearsal-environment.mjs');
-        const transport = await verifiedObserverTransport(executionContext);
-        const binding = productionBinding;
+        const synthetic = authority.syntheticQualification;
+        const transport = synthetic ?? await verifiedObserverTransport(executionContext);
         const observations = authority.observerRecordRoot;
-        const monotonic = process.hrtime.bigint;
-        const bootIdentity = () => readFileSync('/proc/sys/kernel/random/boot_id', 'ascii').trim();
+        const monotonic = synthetic?.now ?? process.hrtime.bigint;
+        const bootIdentity = synthetic?.bootIdentity ??
+          (() => readFileSync('/proc/sys/kernel/random/boot_id', 'ascii').trim());
+        const metadata = synthetic?.metadata ?? (async (options, command = transport.command) => {
+          const observed = await observeRehearsalEnvironment({ ...options, command });
+          requireCondition(observed.gitRevision === manifest.gitRevision &&
+            isDeepStrictEqual(frozenMetadata(observed.frozen), manifest.frozen),
+          'Verified environment differs from the manifest');
+          return observed;
+        });
         let retainedHead = authority.expectedHead;
         let transcript;
         let preAdmissionSample;
-        const verifyContinuity = async (observation, evidence) => {
-          const current = await transport.runtime({ signal: AbortSignal.timeout(5000), deadline: monotonic() + 5_000_000_000n });
+        let continuityVerified = false;
+        const verifyContinuity = async (binding, observation, evidence, phaseTransport) => {
+          const current = await phaseTransport.runtime({ signal: AbortSignal.timeout(5000), deadline: monotonic() + 5_000_000_000n });
           requireCondition(isDeepStrictEqual(current, evidence?.runtime), 'Observer runtime continuity changed');
           return productionSample(binding, observation, bootIdentity(), monotonic);
         };
+        const observer = (binding, phaseTransport, pre) => createProductionObservation(binding, {
+          ...phaseTransport, now: monotonic, bootIdentity,
+          metadata: options => metadata(options, phaseTransport.command),
+          finalContinuity: async (observation, evidence) => {
+            const sample = await verifyContinuity(binding, observation, evidence, phaseTransport);
+            if (pre) preAdmissionSample = sample;
+          },
+          onEnvironment: pre ? () => { completedChecks.push('environment'); stage = 'observation'; } : undefined,
+          ...productionObservationClaim(observations, binding),
+          retain: evidence => {
+            if (pre) transcript = evidence;
+            publishOnce(observations, 'observer-transcript-' + binding.attemptId + '.json', canonical(evidence));
+          }
+        });
         scope = {
-          producer: 'production', store: authority.store,
+          producer: 'qualification', store: authority.store,
           expectedHead: () => retainedHead, acceptHead: id => { retainedHead = id; },
-          observe: createProductionObservation(binding, {
-            ...transport, now: monotonic, bootIdentity,
-            finalContinuity: async (observation, evidence) => {
-              preAdmissionSample = await verifyContinuity(observation, evidence);
-            },
-            onEnvironment: () => {
-              completedChecks.push('environment');
-              stage = 'observation';
-            },
-            metadata: async options => {
-              const observed = await observeRehearsalEnvironment({ ...options, command: transport.command });
-              requireCondition(observed.gitRevision === manifest.gitRevision &&
-                isDeepStrictEqual(frozenMetadata(observed.frozen), manifest.frozen),
-              'Verified environment differs from the manifest');
-              return observed;
-            },
-            ...productionObservationClaim(observations, binding),
-            retain: evidence => {
-              transcript = evidence;
-              publishOnce(observations, 'observer-transcript-' + binding.attemptId + '.json', canonical(evidence));
-            }
-          }),
+          observe: observer(productionBinding, transport, true),
           preAdmissionSample: () => preAdmissionSample,
-          finalSample: observation => verifyContinuity(observation, transcript)
+          finalSample: async observation => {
+            const refreshed = await metadata({ provenance: true }, transport.command);
+            requireCondition(identity('approved-environment', refreshed.facts) === authority.environmentSha256,
+              'Final environment or ownership differs');
+            const sample = await verifyContinuity(productionBinding, observation, transcript, transport);
+            continuityVerified = true;
+            return sample;
+          },
+          invocationSample(observation) {
+            requireCondition(continuityVerified && !exists(join(observations, 'observer-pending.json')),
+              'Final observer continuity or closure is unconfirmed');
+            continuityVerified = false;
+            return productionSample(productionBinding, observation, bootIdentity(), monotonic);
+          },
+          postObserve: async (_before, signal) => {
+            const post = qualification.post;
+            const postTransport = synthetic ?? await verifiedObserverTransport(executionContext, 'post');
+            return observer(post, postTransport, false)(trial,
+              { attemptId: post.attemptId, challenge: post.challenge, observerDigest: post.observerDigest }, signal);
+          }
         };
       }
+
       requireCondition(scope || !snapshot.events.some(event => event.observationId || event.observationAttempt),
         'Committed fixture requires its retained provenance context');
       let head = scope?.expectedHead();
@@ -576,19 +610,20 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           ...(authority && { observerDigest: authority.observerDigest }) };
       if (scope) {
         const approval = scope.store.loadApproval();
-        requireCondition(approval.mode === (verifiedMode ? 'formal' : 'fixture') && approval.manifestSha256 ===
+        requireCondition(approval.mode === (verifiedMode ? 'qualification' : 'fixture') && approval.manifestSha256 ===
           digest(readVerified(root, 'manifest.json')), 'Scoped approval differs from the exact manifest');
         const retained = scope.store.resolveHead(rawLedger(), head);
         requireCondition(!retained.unacknowledged, 'Unacknowledged ledger prefix');
       }
       const evidencePath = join(evidenceRoot, trial.trialId);
       requireCondition(!exists(evidencePath), 'Trial evidence path already exists: ' + evidencePath);
-      const run = (mode === 'fixture' ? fixtureRunners : runners)?.[trial.scenario];
+      const run = authority?.syntheticQualification ? authority.syntheticQualification.run :
+        (mode === 'fixture' ? fixtureRunners : runners)?.[trial.scenario];
       requireCondition(typeof run === 'function' && (verifiedMode || typeof verifyEnvironment === 'function'),
         'Execution requires a scenario runner and an explicit environment verifier');
       try {
         requireCondition(manifest.gitRevision && manifest.frozen, 'Frozen Git and environment metadata are required');
-        if (mode !== 'fixture') {
+        if (mode !== 'fixture' && !authority?.syntheticQualification) {
           const git = async (...args) => {
             const result = await execute('git', ['-C', repo, ...args], { encoding: 'utf8' });
             return result.stdout.trim();
@@ -663,8 +698,24 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       const accounting = scope && createProducerHandoff(trial);
       try {
         const { project, proxyUrl, stableConfigSha256, environmentFingerprint } = manifest.frozen;
+        let permittedIntent;
+        let invoked = false;
         const invoke = () => {
-          requireCondition(!verifiedMode, 'Real-runner dispatch is unconditionally locked');
+          if (verifiedMode) {
+            checkQualificationInvocation({ mode, authority, qualification, trial, intent: permittedIntent,
+              start, head, invoked });
+            const bytes = rawLedger();
+            requireCondition(bytes.length === start.sequence + 1 &&
+              bytes.at(-1).equals(Buffer.from(JSON.stringify(permittedIntent, null, 2) + '\n')),
+            'Durable qualification intent differs');
+            const retained = scope.store.resolveHead(bytes, head);
+            requireCondition(retained.unacknowledged === 1 && retained.head.record.kind === 'admission',
+              'Qualification admission differs after intent');
+            invoked = true;
+            // The final sample and invocation stay in this synchronous frame.
+            const sample = scope.invocationSample(observation);
+            gate = dispatchGate(observationId, digest(bytes.at(-2)), permittedIntent, sample);
+          }
           return run({ arm: trial.arm, trialId: trial.trialId, evidenceRoot,
             ...(scope && { accountEvidence: true, producerHandoff: accounting.handoff }),
             frozen: { project, proxyUrl, stableConfigSha256, environmentFingerprint } });
@@ -698,7 +749,10 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
             appendIntent: admissionId => append(load(), { type: 'dispatch_intent', trialId: trial.trialId,
               startedAt: start.sequence, admissionId }),
             finalSample: () => scope.finalSample(observation),
-            recordGate: (sample, intent) => { gate = dispatchGate(observationId, digest(records.at(-1)), intent, sample); },
+            recordGate: (sample, intent) => {
+              if (verifiedMode) permittedIntent = intent;
+              else gate = dispatchGate(observationId, digest(records.at(-1)), intent, sample);
+            },
             invoke });
           const completion = await Promise.race([
             permit().then(value => ({ value })),
@@ -724,6 +778,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
         if (scope) {
           const prefix = join(collectionEvidenceDirectory(mode), trial.trialId);
           const accountable = hasRunnerEvidence(result);
+          requireCondition(!verifiedMode || accountable, 'Missing accountable qualification producer evidence');
           const stagedLinks = join(root, 'controller-evidence');
           const index = accountable ? sealRunnerEvidence({ result, root, prefix, trial,
             linked: exists(stagedLinks) ? stagedLinks : undefined,
