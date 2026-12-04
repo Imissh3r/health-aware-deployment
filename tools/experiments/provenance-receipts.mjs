@@ -1,6 +1,6 @@
 import { readdirSync } from 'node:fs';
 import { isAbsolute, relative } from 'node:path';
-import { canonical, digest, identity, insist, isDigest, isId, parseRecord, publishOnce,
+import { canonical, digest, identity, insist, isDigest, isId, parseLedgerRecord, parseRecord, publishOnce,
   readVerified, verifiedPath } from './provenance-records.mjs';
 
 const kinds = new Set(['genesis', 'blocked', 'admission', 'terminal', 'decision', 'closure']);
@@ -38,7 +38,7 @@ function checkRecord(record, previous, context, records) {
   const extension = records.slice(previous.record.count, record.count);
   const legalLength = record.kind === 'terminal' ? [1, 2] : [1];
   insist(legalLength.includes(extension.length), 'Illegal commitment prefix extension');
-  const tail = parseRecord(extension.at(-1), { exact: false });
+  const tail = parseLedgerRecord(extension.at(-1));
   insist(suffix[record.kind]?.includes(tail.type) && record.associated === digest(extension.at(-1)),
     'Commitment does not bind its required ledger record');
   if (record.kind === 'terminal') {

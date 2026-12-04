@@ -31,7 +31,20 @@ function encode(value) {
 
 export const canonical = value => Buffer.from(encode(value));
 
+const measurementFields = new Set(['elapsed_ms', 'latency_ms', 'error_rate_percent']);
+
 export function parseRecord(bytes, { exact = true } = {}) {
+  return parseJsonRecord(bytes, exact, false);
+}
+
+// The ledger commits exact JSON.stringify bytes. Only designated measurement
+// fields in an outcome can carry fractional JSON numbers.
+export function parseLedgerRecord(bytes) {
+  return parseJsonRecord(bytes, false, true);
+}
+
+function parseJsonRecord(bytes, exact, ledger) {
+  let fractionalMeasurement = false;
   const input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   let position = 0;
   const whitespace = /[\t\n\r ]*/y;
@@ -47,7 +60,7 @@ export function parseRecord(bytes, { exact = true } = {}) {
     position++;
     return true;
   }
-  function scalar() {
+  function scalar(measurement = false) {
     skip();
     token.lastIndex = position;
     const match = token.exec(input);
@@ -55,12 +68,16 @@ export function parseRecord(bytes, { exact = true } = {}) {
     position = token.lastIndex;
     const value = JSON.parse(match[0]);
     if (typeof value === 'number') {
-      insist(Number.isSafeInteger(value) && String(value) === match[0], 'Unsupported numeric representation');
+      const integer = Number.isSafeInteger(value) && String(value) === match[0];
+      const fraction = measurement && Number.isFinite(value) && !Number.isInteger(value) &&
+        value > 0 && String(value) === match[0];
+      insist(integer || fraction, 'Unsupported numeric representation');
+      fractionalMeasurement ||= fraction;
     }
     if (typeof value === 'string') quoted(value);
     return value;
   }
-  function value(depth) {
+  function value(depth, inOutcome = false, measurement = false) {
     insist(depth < 128, 'Record nesting limit');
     if (take('{')) {
       const object = Object.create(null);
@@ -68,7 +85,8 @@ export function parseRecord(bytes, { exact = true } = {}) {
         do {
           const key = scalar();
           insist(typeof key === 'string' && !Object.hasOwn(object, key) && take(':'), 'Invalid or duplicate object key');
-          object[key] = value(depth + 1);
+          const nestedOutcome = inOutcome || (ledger && depth === 0 && key === 'outcome');
+          object[key] = value(depth + 1, nestedOutcome, inOutcome && measurementFields.has(key));
         } while (take(','));
         insist(take('}'), 'Unclosed object');
       }
@@ -77,16 +95,18 @@ export function parseRecord(bytes, { exact = true } = {}) {
     if (take('[')) {
       const array = [];
       if (!take(']')) {
-        do { array.push(value(depth + 1)); } while (take(','));
+        do { array.push(value(depth + 1, inOutcome)); } while (take(','));
         insist(take(']'), 'Unclosed array');
       }
       return array;
     }
-    return scalar();
+    return scalar(measurement);
   }
   const result = value(0);
   skip();
   insist(position === input.length, 'Trailing record data');
+  insist(!fractionalMeasurement || ['outcome', 'reconcile'].includes(result?.type),
+    'Fractional measurements require an outcome event');
   insist(!exact || canonical(result).equals(bytes), 'Noncanonical record bytes');
   return result;
 }

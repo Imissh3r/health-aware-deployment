@@ -8,7 +8,7 @@ import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import { canonical, digest, identity, parseRecord, publishOnce, readVerified } from './provenance-records.mjs';
+import { canonical, digest, identity, parseLedgerRecord, parseRecord, publishOnce, readVerified } from './provenance-records.mjs';
 import { proposeTransition, retainTransition } from './provenance-receipts.mjs';
 import { AdmissionAcknowledgementLost, blockedObservation, checkFreshness, createDispatchPermit, dispatchGate, validateBlockedObservation, validateObservationScope, verifyEnvironmentEpoch } from './provenance-admission.mjs';
 import { createProducerHandoff, fixtureArtifactIndex, hasRunnerEvidence, indexIdentity, postArmEvidence, runnerEvidenceQuiescent, sealPendingRunnerEvidence, sealRunnerEvidence } from './provenance-seal.mjs';
@@ -431,6 +431,8 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       : readdirSync(ledger).filter(file => !file.startsWith('.pending-')).sort();
     const events = files.map((file, index) => {
       requireCondition(file === eventFile(index + 1), 'Missing, duplicate or unexpected collection ledger record');
+      // Keep replay's ordinary JSON objects after strict ledger validation.
+      if (bytes) parseLedgerRecord(bytes[index]);
       const event = bytes ? JSON.parse(bytes[index]) : read(join(ledger, file));
       requireCondition(event.sequence === index + 1 && event.manifestHash === manifestHash &&
         event.mode === mode && present(event.recordedAt), 'Conflicting collection ledger metadata');
