@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, realpathSync, statSync, lstatSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, readlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { identity, digest, insist, isDigest, readVerified } from './provenance-records.mjs';
 import { observeRehearsalEnvironment } from './rehearsal-environment.mjs';
@@ -21,10 +21,25 @@ function verifyRegistrations(roots) {
   return paths;
 }
 
+const historicalFixtureRoot = '/home/sree_odin/projects/health-aware-workflow-comparison/experiments/results/.d4-disposable-01';
+const historicalLinkEntry = 'unsafe/symlink';
+
+export function matchesHistoricalFixtureLink(root, entry, isLink, linkText, expected) {
+  return root === historicalFixtureRoot && entry === historicalLinkEntry && isLink &&
+    linkText === 'original' && exactFields(expected, 'symlink') && expected.symlink === 'original';
+}
+
 function verifyHistoricalInventory(inventory, path, prefix = '') {
   for (const item of readdirSync(join(path, prefix), { withFileTypes: true })) {
     const relative = prefix ? prefix + '/' + item.name : item.name;
-    if (item.isDirectory()) {
+    if (path === historicalFixtureRoot && relative === historicalLinkEntry) {
+      const link = join(path, relative);
+      exactDirectory(dirname(link));
+      const isLink = lstatSync(link).isSymbolicLink();
+      insist(matchesHistoricalFixtureLink(path, relative, isLink, isLink ? readlinkSync(link) : null,
+        inventory[relative]), 'Approved historical symlink differs');
+      delete inventory[relative];
+    } else if (item.isDirectory()) {
       insist(Object.hasOwn(inventory, relative) && inventory[relative] === null, 'Unexpected historical directory');
       delete inventory[relative];
       verifyHistoricalInventory(inventory, path, relative);
@@ -36,6 +51,13 @@ function verifyHistoricalInventory(inventory, path, prefix = '') {
   }
 }
 
+function rejectActiveLinks(path) {
+  for (const entry of readdirSync(path, { withFileTypes: true })) {
+    insist(!entry.isSymbolicLink(), 'Symbolic link in active formal evidence');
+    if (entry.isDirectory()) rejectActiveLinks(join(path, entry.name));
+  }
+}
+
 export function verifyFormalRoots(profile, { repository, candidate, commitmentRoot, collection }) {
   insist(exactFields(profile, 'schema roots active historical records absent observerRoots') && profile.schema === 'formal-settlement-profile/v1' &&
     Array.isArray(profile.roots) && profile.historical && profile.records && Array.isArray(profile.absent) && Array.isArray(profile.observerRoots),
@@ -44,6 +66,7 @@ export function verifyFormalRoots(profile, { repository, candidate, commitmentRo
   insist(exactFields(profile.active, 'candidate commitmentRoot backup reports') && profile.active.candidate===candidate &&
     profile.active.commitmentRoot===commitmentRoot && new Set(Object.values(profile.active)).size===4 &&
     Object.values(profile.active).every(path=>registered.has(path)), 'Unregistered formal collection or commitment root');
+  for (const path of Object.values(profile.active)) rejectActiveLinks(path);
   for(const p of profile.absent) {
     insist(isAbsolute(p) && realpathSync(dirname(p))===dirname(p) &&
       !registered.has(p) && !lstatSync(p,{throwIfNoEntry:false}), 'Historical absent path changed');

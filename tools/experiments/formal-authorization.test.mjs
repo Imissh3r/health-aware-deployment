@@ -71,7 +71,7 @@ test('decision authority is exact and does not describe a dispatch', () => {
 });
 
 test('formal root settlement checks historical bytes separately from live revision', async t => {
-  const { mkdirSync, mkdtempSync, rmSync, writeFileSync, statSync } = await import('node:fs');
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync, statSync, symlinkSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { verifyFormalRoots } = await import('./formal-settlement.mjs');
@@ -96,6 +96,12 @@ test('formal root settlement checks historical bytes separately from live revisi
   const live = { repository, candidate, commitmentRoot, collection:'formal', revision:'new live revision' };
   verifyFormalRoots(profile,live);
   assert.throws(()=>verifyFormalRoots(profile,{...live,candidate:historical}),/Unregistered formal/);
+  symlinkSync('manifest.json',join(historical,'unexpected-link'));
+  assert.throws(()=>verifyFormalRoots(profile,live),/Historical evidence/);
+  rmSync(join(historical,'unexpected-link'));
+  symlinkSync('missing',join(candidate,'active-link'));
+  assert.throws(()=>verifyFormalRoots(profile,live),/Symbolic link in active/);
+  rmSync(join(candidate,'active-link'));
   mkdirSync(join(parent,'unknown'));
   assert.throws(()=>verifyFormalRoots(profile,live),/Unknown comparison/);
   rmSync(join(parent,'unknown'),{recursive:true});
@@ -104,4 +110,17 @@ test('formal root settlement checks historical bytes separately from live revisi
   rmSync(join(observerRoot,'observer-pending.json'));
   writeFileSync(anchor,'formal live revision');
   assert.throws(()=>verifyFormalRoots(profile,live),/archival anchor differs/);
+});
+
+test('historic fixture link exception requires exact scope, type, text and inventory marker', async () => {
+  const { matchesHistoricalFixtureLink } = await import('./formal-settlement.mjs');
+  const root = '/home/sree_odin/projects/health-aware-workflow-comparison/experiments/results/.d4-disposable-01';
+  const entry = 'unsafe/symlink';
+  const inventory = { symlink: 'original' };
+  assert(matchesHistoricalFixtureLink(root, entry, true, 'original', inventory));
+  assert(!matchesHistoricalFixtureLink(root, entry, false, null, inventory));
+  assert(!matchesHistoricalFixtureLink(root, entry, true, './original', inventory));
+  assert(!matchesHistoricalFixtureLink(root, entry, true, 'original', null));
+  assert(!matchesHistoricalFixtureLink(root, 'unsafe/extra', true, 'original', inventory));
+  assert(!matchesHistoricalFixtureLink(root+'-different', entry, true, 'original', inventory));
 });
