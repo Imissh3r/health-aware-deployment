@@ -4,8 +4,8 @@ import {
   closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, realpathSync, unlinkSync
 } from 'node:fs';
-import { checkBatchWindow, checkNextFormalArm, checkSettlementFreshness, checkSettlementRecord, hostBoot, exactFields } from './formal-authorization.mjs';
-import { noOperationalHolder, verifyFormalRoots, verifyFormalSettlement } from './formal-settlement.mjs';
+import { checkBatchWindow, checkNextFormalArm, checkSettlementFreshness, checkSettlementRecord, hostBoot, exactFields, formalSuccessor } from './formal-authorization.mjs';
+import { noOperationalHolder, verifyFormalRoots, verifyFormalSettlement, verifyFormalSuccessor } from './formal-settlement.mjs';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,12 +72,18 @@ function attempt(pair, round) {
   };
 }
 
-export function generateCollectionManifest({ seed, gitRevision = null, frozen = null, protocolRevision = 'Draft v1.2' }) {
+export function generateCollectionManifest({ seed, gitRevision = null, frozen = null, protocolRevision = 'Draft v1.2', successor }) {
   requireCondition(matches(/^(?:[a-f0-9]{2}){1,64}$/, seed), 'Provide an explicit lowercase hex seed (1–64 bytes)');
   requireCondition(gitRevision === null || matches(gitHash, gitRevision), 'Expected a full Git revision');
   const environment = frozen === null ? null : frozenMetadata(frozen);
   requireCondition(['Draft v1.2', 'Controlled v1.3'].includes(protocolRevision), 'Unknown formal protocol revision');
   const provenance = { schemaVersion: 1, protocolRevision, algorithm, seed, gitRevision, frozen: environment };
+  if (successor !== undefined) {
+    requireCondition(exactFields(successor, 'dispositionSha256') && matches(hexDigest, successor.dispositionSha256) &&
+      protocolRevision === 'Controlled v1.3' && seed === formalSuccessor.seed && gitRevision &&
+      gitRevision !== formalSuccessor.originalRevision && environment, 'Invalid exact formal successor scope');
+    provenance.successor = { dispositionSha256: successor.dispositionSha256 };
+  }
   const scheduleId = 'wc-' + sha256(json(provenance));
   const pairs = Object.keys(runners).flatMap(scenario => {
     const order = ['HC', 'HC', 'HC', 'HC', 'CH', 'CH', 'CH', 'CH'];
@@ -97,6 +103,16 @@ export function generateCollectionManifest({ seed, gitRevision = null, frozen = 
       return { ...pair, original: attempt(pair, 1) };
     });
   });
+  if (successor !== undefined) {
+    pairs.shift();
+    for (const pair of pairs) {
+      const originalPairId = formalSuccessor.originalScheduleId + pair.pairId.slice(scheduleId.length);
+      pair.originalObligation = { pairId: originalPairId, arms: pair.original.arms.map(({ arm, trialId, driverRunId }) => ({
+        trialId, driverRunId, originalTrialId: originalPairId + '-r01-' + arm,
+        originalDriverRunId: originalPairId + '-r01-' + arm + '-driver'
+      })) };
+    }
+  }
   return { ...provenance, scheduleId, pairs };
 }
 
@@ -146,6 +162,11 @@ function publish(path, value) {
 
 export function initializeCollection(directory, manifest, { mode = 'formal' } = {}) {
   validateCollectionPlan(mode, manifest);
+  if (mode === 'formal' && (manifest.successor || basename(directory) === formalSuccessor.collection)) {
+    requireCondition(manifest.successor && resolve(directory) === join(repo, 'experiments/results', formalSuccessor.collection),
+      'Incorrect formal successor initialization root');
+    verifyFormalSuccessor(manifest.successor, repo, basename(directory));
+  }
   mkdirSync(directory, { mode: 0o700 });
   sync(dirname(resolve(directory)));
   mkdirSync(join(directory, 'ledger'), { mode: 0o700 });
@@ -640,10 +661,10 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
   async function freshSettlement(record, subject) {
     const { verifiedObserverTransport } = await import('./database-observer-qualification.mjs');
     const started = formalNow(), boot = formalBoot(), expectedHead = verifiedHead;
-    const scope = { authorization: record, repository: repo.replace(/\/$/, ''), expectedHead, subject };
+    const scope = { authorization: record, repository: repo.replace(/\/$/, ''), expectedHead, subject, successor: manifest.successor };
     let observed;
     if (syntheticFormal) {
-      verifyFormalRoots(authority.formal.profile, { ...record, repository: scope.repository });
+      verifyFormalRoots(authority.formal.profile, { ...record, repository: scope.repository, successor: scope.successor });
       observed = await syntheticFormal.settle(scope);
     } else {
       const transport = await verifiedObserverTransport(executionContext);

@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, readlinkSync, openSync, closeSync, fstatSync, constants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { identity, digest, insist, isDigest, readVerified } from './provenance-records.mjs';
+import { identity, digest, insist, isDigest, parseRecord, readVerified } from './provenance-records.mjs';
 import { observeRehearsalEnvironment } from './rehearsal-environment.mjs';
-import { exactFields, hostBoot } from './formal-authorization.mjs';
+import { exactFields, hostBoot, formalSuccessor } from './formal-authorization.mjs';
 
 function exactDirectory(path) {
   insist(isAbsolute(path) && realpathSync(path) === path && statSync(path).isDirectory(), 'Unverified registered root');
@@ -95,10 +95,59 @@ function rejectActiveLinks(path) {
   }
 }
 
-function verifyProfile(profile, { repository, candidate, commitmentRoot, collection }, pendingRegistration) {
+export function validateFormalSuccessorDisposition(disposition) {
+  const original = formalSuccessor;
+  insist(exactFields(disposition, 'schema status originalCollection originalRevision originalManifestSha256 originalHead originalHeadSha256 successorCollection plannedPairs originalStarts provenanceShortfalls pairedCredit originalExecutionProhibited retainsFailedReset retainsPartialSeal retainsHistoricalHold settlementEvidenceSha256') &&
+    disposition.schema === 'formal-successor-disposition/v1' && disposition.status === 'permanently_discontinued' &&
+    ['originalCollection','originalRevision','originalManifestSha256','originalHead','originalHeadSha256']
+      .every(key => disposition[key] === original[key]) &&
+    disposition.successorCollection === original.collection && disposition.plannedPairs === 24 &&
+    disposition.originalStarts === 2 && disposition.provenanceShortfalls === 1 && disposition.pairedCredit === 0 &&
+    ['originalExecutionProhibited','retainsFailedReset','retainsPartialSeal','retainsHistoricalHold']
+      .every(key => disposition[key] === true) && isDigest(disposition.settlementEvidenceSha256),
+  'Unapproved original formal collection disposition');
+}
+
+export function verifyFormalSuccessor(scope, repository, collection) {
+  insist(collection === formalSuccessor.collection, 'Incorrect formal successor collection');
+  const path = formalSuccessor.dispositionPath;
+  const bytes = readVerified(dirname(path), basename(path));
+  insist(digest(bytes) === scope.dispositionSha256, 'Formal successor disposition bytes differ');
+  const disposition = parseRecord(bytes);
+  validateFormalSuccessorDisposition(disposition);
+  const support = formalSuccessor.settlementEvidencePath;
+  insist(digest(readVerified(dirname(support), basename(support))) === disposition.settlementEvidenceSha256,
+    'Formal successor disposition support bytes differ');
+  const original = join(repository, 'experiments/results', formalSuccessor.originalCollection);
+  insist(digest(readVerified(original, 'manifest.json')) === formalSuccessor.originalManifestSha256,
+    'Original frozen formal manifest bytes differ');
+}
+
+export function verifySuccessorSettlementScope(profile, repository, scope) {
+  const original = formalSuccessor.originalCollection;
+  const evidence = dirname(formalSuccessor.dispositionPath);
+  const candidate = join(repository, 'experiments/results', original);
+  const commitmentRoot = join(evidence, original + '-commitments');
+  const observerRoot = join(commitmentRoot, original);
+  const terminal = join(observerRoot, 'commitments/000000000005.json');
+  insist(profile.records[formalSuccessor.dispositionPath] === scope.dispositionSha256 &&
+    profile.records[terminal] === formalSuccessor.originalHeadSha256 &&
+    [candidate, commitmentRoot, join(evidence, original + '-backup')].every(path =>
+      Object.hasOwn(profile.historical, path) && profile.roots.some(root => root.path === path)) &&
+    (profile.roots.some(root => root.path === '/tmp/workflow-comparison-formal-01-reports') ||
+      profile.absent.includes('/tmp/workflow-comparison-formal-01-reports')) &&
+    profile.observerRoots.includes(observerRoot),
+  'Formal successor settlement lacks exact preserved history, observer scope or disposition');
+}
+
+function verifyProfile(profile, { repository, candidate, commitmentRoot, collection, successor }, pendingRegistration) {
   insist(exactFields(profile, 'schema roots active historical records absent observerRoots') && profile.schema === 'formal-settlement-profile/v1' &&
     Array.isArray(profile.roots) && profile.historical && profile.records && Array.isArray(profile.absent) && Array.isArray(profile.observerRoots),
   'Unapproved formal settlement profile');
+  if (successor) {
+    verifySuccessorSettlementScope(profile, repository, successor);
+    verifyFormalSuccessor(successor, repository, collection);
+  }
   const registered = verifyRegistrations(profile.roots);
   insist(exactFields(profile.active, 'candidate commitmentRoot backup reports') && profile.active.candidate === candidate &&
     profile.active.commitmentRoot === commitmentRoot && new Set(Object.values(profile.active)).size === 4,
@@ -182,9 +231,9 @@ export function noOperationalHolder(repository) {
   }
 }
 
-export async function verifyFormalSettlement(profile, { authorization, repository, expectedHead, subject, command }) {
+export async function verifyFormalSettlement(profile, { authorization, repository, expectedHead, subject, command, successor }) {
   const boot = hostBoot();
-  verifyFormalRoots(profile, { repository, ...authorization });
+  verifyFormalRoots(profile, { repository, ...authorization, successor });
   noOperationalHolder(repository);
   const metadata = await observeRehearsalEnvironment({ command, provenance: true });
   insist(identity('approved-environment', metadata.facts) === authorization.environmentSha256 && boot === hostBoot(),

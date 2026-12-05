@@ -196,6 +196,7 @@ async function fixture(t, config = {}) {
     async reset() {
       trace.push(['reset', now]);
       assert.equal(state, clear);
+      if (config.resetDiagnostics) throw Object.assign(new Error('stable route unverified'), { resetVerification: config.resetDiagnostics });
       if (config.resetFails) throw new Error('stable route unverified');
       return { cleared: true };
     }
@@ -819,5 +820,19 @@ test('D6 settled linkage stages exact controller bytes and preserves partial evi
       assert.equal(verifyRunnerSeal(index, { collection: root }, 'trial')
         .get('collection:trial/controller-candidate-nginx.conf').toString(), 'candidate configuration');
     }
+  }
+});
+
+test('post-window reset diagnostics are retained for H and C without changing primary validity', async t => {
+  const evidence = { probes: [{ http_status: 200, version: '2.0.0', error_category: null,
+    started_ns: '1', completed_ns: '2' }] };
+  for (const arm of ['H','C']) {
+    const {summary,events,trace}=await fixture(t,{arm,resetDiagnostics:evidence});
+    assert.equal(summary.validity.status,'valid');
+    assert.equal(summary.nextArmAllowed,false);
+    assert.equal(summary.reset.event.after_primary_cutoff,true);
+    assert.deepEqual(summary.reset.event.reset_verification,evidence);
+    assert.equal(events.filter(e=>e.event==='reset_blocked').length,1);
+    assert.equal(trace.filter(([e])=>e==='restore').length,1);
   }
 });

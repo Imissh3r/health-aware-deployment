@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { collectionEvidenceDirectory, openCollection, validateCollectionPlan } from './formal-collection.mjs';
 import { controllerResult, driverLifecycle, preflightDiagnostic, readWorkload } from './run-formal-healthy-release.mjs';
-import { identity, isDigest, parseRecord, readVerified } from './provenance-records.mjs';
+import { canonical, identity, isDigest, parseRecord, readVerified } from './provenance-records.mjs';
 import { validateObservationScope, verifyDispatchGate, verifyEnvironmentEpoch } from './provenance-admission.mjs';
 import { verifyCommittedLedger } from './provenance-receipts.mjs';
 import { indexIdentity, verifyFixtureArtifacts, verifyPartialRunnerSeal, verifyRunnerSeal } from './provenance-seal.mjs';

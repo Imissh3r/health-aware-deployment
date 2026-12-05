@@ -714,7 +714,9 @@ export async function runFormalFaultScenario(input, adapters, postRollout) {
       try {
         reset = { status: 'verified', event: record('reset_verified', { evidence: await ops.reset() }) };
       } catch (error) {
-        reset = { status: 'failed', event: record('reset_failed', { reason: message(error) }) };
+        reset = { status: 'failed', event: record('reset_failed', { reason: message(error),
+          ...(error.diagnostic && { diagnostic: error.diagnostic }),
+          ...(error.resetVerification && { reset_verification: error.resetVerification }) }) };
       }
     }
   }

@@ -455,11 +455,13 @@ function renderAnalysis(input) {
     selectionRule: qualificationScope(context)
       ? 'Individual-arm qualification metrics only. Excluded from formal statistical contribution.'
       : mode === 'rehearsal' ? 'Individual rehearsal arms only. Excluded from formal paired analysis.' : 'Current WP4 round only. Original and superseded evidence remains in the inventory. Unresolved review excludes the pair.',
+    ...(manifest?.successor && { successorCoverage: { originalPlannedPairs: 24, successorPlannedPairs: 23,
+      originalProvenanceShortfalls: 1, transferredOutcomes: 0, dispositionSha256: manifest.successor.dispositionSha256 } }),
     pairedDifference: mode === 'rehearsal' ? null : 'C minus H',
     quantileMethod: mode === 'rehearsal' ? null : 'Linear interpolation at (n - 1) * p',
     provenanceStatus: audit.status,
     ...(context && { verification: context, certification: context.mode === 'formal' && context.final &&
-      context.coverage?.coverage === 'complete' && pairs.length > 0 && pairs.every(pair => pair.acceptedAttemptId) &&
+      !manifest?.successor && context.coverage?.coverage === 'complete' && pairs.length > 0 && pairs.every(pair => pair.acceptedAttemptId) &&
       audit.status === 'approved_evidence_replay' ? 'final_formal' : context.final ? 'verified_closed_not_certified' : 'interim' }),
     limitations: context ? [...limitations.slice(0, 4), researcherAssurance, limitations.at(-1)] : limitations
   };

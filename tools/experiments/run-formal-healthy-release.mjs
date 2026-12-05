@@ -464,7 +464,9 @@ export async function runFormalHealthyRelease(input, adapters) {
       }
       if (['completed', 'not_required'].includes(cleanup.status)) reset = { status: 'verified', event: record('reset_verified', { evidence: await ops.reset() }) };
     } catch (error) {
-      const failure = record('reset_blocked', { reason: message(error) });
+      const failure = record('reset_blocked', { reason: message(error),
+        ...(error.diagnostic && { diagnostic: error.diagnostic }),
+        ...(error.resetVerification && { reset_verification: error.resetVerification }) });
       reset = { status: 'failed', event: failure };
     }
   }
@@ -525,9 +527,9 @@ export async function runFormalHealthyRelease(input, adapters) {
   return result;
 }
 
-export function command(file, args, timeout) {
+export function command(file, args, timeout, killSignal) {
   return new Promise(resolve => {
-    execFile(file, args, { cwd: root, timeout, maxBuffer: 2 * 1024 * 1024 }, (error, stdout, stderr) => resolve({
+    execFile(file, args, { cwd: root, timeout, killSignal, maxBuffer: 2 * 1024 * 1024 }, (error, stdout, stderr) => resolve({
       stdout, stderr, exitCode: error ? typeof error.code === 'number' ? error.code : null : 0,
       signal: error?.signal ?? null, error: error && message(error)
     }));
@@ -578,6 +580,37 @@ function childProcess(args, onMessage) {
   return { child, finished };
 }
 
+export function remainingResetMs(now, deadline) {
+  const remaining = Number((deadline - now()) / 1_000_000n);
+  if (remaining < 1) throw new Error('Post-window reset deadline expired');
+  return remaining;
+}
+
+// Only the post-window reset uses the bounded stable-route convergence check.
+export async function verifyResetRoute({ now, wait, deadline, checkRoute, observe, probes }) {
+  let consecutive = 0;
+  while (now() < deadline) {
+    await checkRoute();
+    const started = now();
+    const remainingMs = Number((deadline - started) / 1_000_000n);
+    if (remainingMs < 1) break;
+    const observed = await observe(Math.min(1000, remainingMs));
+    const completed = now();
+    const diagnostic = preflightDiagnostic('stable_public_workload', 5000, observed,
+      'stable_workload_status_and_version', '1.0.0');
+    probes.push({ started_ns: String(started), completed_ns: String(completed),
+      http_status: diagnostic.actual_http_status, version: diagnostic.actual_version,
+      error_category: diagnostic.error_category });
+    consecutive = stable(observed) ? consecutive + 1 : 0;
+    if (consecutive === 3 && completed <= deadline) return observed;
+    const next = completed + 200_000_000n;
+    if (next >= deadline) break;
+    await wait(next);
+  }
+  rejectPreflight('Stable public workload did not converge to HTTP 200 / 1.0.0 within the reset deadline',
+    preflightDiagnostic('stable_public_workload', 5000, probes.at(-1), 'three_consecutive_stable_responses', '1.0.0'));
+}
+
 export function liveAdapters(frozen) {
   const now = () => process.hrtime.bigint();
   const compose = ['compose', '--profile', 'routing'];
@@ -605,37 +638,63 @@ export function liveAdapters(frozen) {
     }
     console.log(JSON.stringify(checks));
   `;
-  async function reset() {
+  async function checkRoute(budget, killSignal) {
     const bindingStarted = now();
-    const binding = await command('docker', [...compose, 'port', 'nginx', '80'], 10_000);
+    const bindingBudget = budget();
+    const binding = await command('docker', [...compose, 'port', 'nginx', '80'], bindingBudget, killSignal);
     if (binding.exitCode !== 0 || binding.stdout.trim() !== url.host) rejectPreflight('Frozen proxy binding check failed',
-      preflightDiagnostic('proxy_binding', 10_000, {
+      preflightDiagnostic('proxy_binding', bindingBudget, {
         elapsed_ns: String(now() - bindingStarted), error_category: binding.exitCode !== 0 ? 'command_failed' : null
       }, 'frozen_proxy_binding', null, null));
     const state = routing.readRoutingState();
     const stableConfig = sha256(nginx.readRuntimeConfig());
     if (!clear(state) || stableConfig !== frozen.stableConfigSha256) rejectPreflight('Stable routing state or config check failed',
       preflightDiagnostic('stable_routing', null, null, 'unowned_frozen_stable_route', null, null));
-    const observed = await observeProxy(1000, { url: url.href, diagnostics: true });
-    if (!stable(observed)) rejectPreflight('Stable public workload did not return HTTP 200 / 1.0.0',
-      preflightDiagnostic('stable_public_workload', 1000, observed, 'stable_workload_status_and_version', '1.0.0'));
-    const publicRoute = { http_status: observed.http_status, version: observed.version };
-    const faultStarted = now();
-    const fault = await command('docker', [...compose, 'exec', '-T', 'candidate', 'sh', '-eu', '-c',
-      'test -n "$WORKLOAD_FAULT_FILE"; test ! -e "$WORKLOAD_FAULT_FILE"'], 10_000);
-    if (fault.exitCode !== 0) rejectPreflight('Candidate workload fault state could not be verified clear',
-      preflightDiagnostic('candidate_fault_flag', 10_000, { elapsed_ns: String(now() - faultStarted) },
-        'candidate_fault_absent', null, null));
-    const probeStarted = now();
-    const probes = await command('docker', [...compose, 'exec', '-T', 'candidate',
-      'node', '--input-type=module', '-e', probeSource], 10_000);
-    if (probes.exitCode !== 0) rejectPreflight('Candidate health, dependency or workload check failed',
-      preflightDiagnostic('candidate_checks_command', 10_000, {
-        elapsed_ns: String(now() - probeStarted), error_category: 'command_failed'
-      }, 'candidate_checks_command_success', null, null));
-    const checks = candidatePreflightChecks(probes.stdout, String(now() - probeStarted));
-    return { state, stable_config_sha256: stableConfig, public_route: publicRoute,
-      candidate_checks: checks, proxy_binding: url.host };
+    return { state, stableConfig };
+  }
+  async function verifyReset(postWindow) {
+    const started = now(), deadline = started + 5_000_000_000n;
+    const probes = [];
+    const evidence = () => ({ started_ns: String(started), completed_ns: String(now()),
+      deadline_ns: String(deadline), probes });
+    const budget = () => postWindow ? remainingResetMs(now, deadline) : 10_000;
+    const killSignal = postWindow ? 'SIGKILL' : undefined;
+    const observe = timeout => observeProxy(timeout, { url: url.href, diagnostics: true });
+    try {
+      let route;
+      const check = async () => { route = await checkRoute(budget, killSignal); };
+      if (!postWindow) await check();
+      const observed = postWindow ? await verifyResetRoute({ now, wait: waitUntil, deadline,
+        checkRoute: check, observe, probes }) : await observe(1000);
+      if (!stable(observed)) rejectPreflight('Stable public workload did not return HTTP 200 / 1.0.0',
+        preflightDiagnostic('stable_public_workload', 1000, observed, 'stable_workload_status_and_version', '1.0.0'));
+      const publicRoute = { http_status: observed.http_status, version: observed.version };
+      const faultStarted = now();
+      const faultBudget = budget();
+      const fault = await command('docker', [...compose, 'exec', '-T', 'candidate', 'sh', '-eu', '-c',
+        'test -n "$WORKLOAD_FAULT_FILE"; test ! -e "$WORKLOAD_FAULT_FILE"'], faultBudget, killSignal);
+      if (fault.exitCode !== 0) rejectPreflight('Candidate workload fault state could not be verified clear',
+        preflightDiagnostic('candidate_fault_flag', faultBudget, { elapsed_ns: String(now() - faultStarted) },
+          'candidate_fault_absent', null, null));
+      const probeStarted = now();
+      const probeBudget = budget();
+      const candidateProbe = await command('docker', [...compose, 'exec', '-T', 'candidate',
+        'node', '--input-type=module', '-e', probeSource], probeBudget, killSignal);
+      if (candidateProbe.exitCode !== 0) rejectPreflight('Candidate health, dependency or workload check failed',
+        preflightDiagnostic('candidate_checks_command', probeBudget, {
+          elapsed_ns: String(now() - probeStarted), error_category: 'command_failed'
+        }, 'candidate_checks_command_success', null, null));
+      const checks = candidatePreflightChecks(candidateProbe.stdout, String(now() - probeStarted));
+      if (postWindow) {
+        await check();
+        if (now() > deadline) throw new Error('Post-window reset deadline expired');
+      }
+      return { state: route.state, stable_config_sha256: route.stableConfig, public_route: publicRoute,
+        candidate_checks: checks, proxy_binding: url.host, ...(postWindow && { reset_verification: evidence() }) };
+    } catch (error) {
+      if (postWindow) error.resetVerification = evidence();
+      throw error;
+    }
   }
   return {
     now, waitUntil,
@@ -648,9 +707,9 @@ export function liveAdapters(frozen) {
       routing = await import('../controller/deployment-state.mjs');
       nginx = await import('../controller/nginx-routing.mjs');
       ({ observeProxy } = await import('../controller/observe-proxy.mjs'));
-      return reset();
+      return verifyReset(false);
     },
-    reset,
+    reset: () => verifyReset(true),
     routingState: () => routing.readRoutingState(),
     observe: () => observeProxy(1000, { url: url.href, versionStatuses: [200, 500] }),
     startDriver(args, onMessage) {

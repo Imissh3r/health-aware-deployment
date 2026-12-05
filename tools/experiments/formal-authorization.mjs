@@ -1,6 +1,20 @@
 import { readFileSync } from 'node:fs';
 import { canonical, digest, insist, isDigest, isId, isNs } from './provenance-records.mjs';
 
+// This is the single approved Gate F succession, with no transferable outcomes.
+export const formalSuccessor = Object.freeze({
+  originalCollection: 'formal-workflow-comparison-01',
+  collection: 'formal-workflow-comparison-02',
+  originalRevision: '990ed8097b1c86d905cabc6e30757486ed5c7680',
+  originalManifestSha256: '8858edd13d4b87e1305f276093d7c7ae1451fc2bd086a74a6c3924462e166670',
+  originalScheduleId: 'wc-6d00c23b84055c2ba473e19b50d2ec25c9c39e08453afe798b399e78df15b2a6',
+  originalHead: '500d80006d1bdd9a9d394b2b46ada6c53853d992c41f113ff880bc60beb196dc',
+  originalHeadSha256: '69917d01436fccad0f6635cad1161ebc624035dd4dca6b06f320bde8f2b9b7a0',
+  seed: 'd50e22a32d734fe08966eaa4222c3f63d9fac9805d7e7bc2f45d21b88b2873c8',
+  dispositionPath: '/home/sree_odin/health-aware-deployment-evidence/gate-f-formal-01-permanent-disposition.json',
+  settlementEvidencePath: '/home/sree_odin/health-aware-deployment-evidence/gate-f-formal-01-disposition-support.json'
+});
+
 const maxBatchNs = 90n * 60n * 1_000_000_000n;
 const maxSettlementAgeNs = 60_000_000_000n;
 
@@ -44,9 +58,10 @@ export function validateFormalBatch(batch, approval, manifest, at, boot) {
   }
   const pairs = manifest.pairs?.filter(pair => pair.scenario === batch.scenario) ?? [];
   const assignments = pairs.flatMap(pair => pair.original.arms.map(arm => arm.trialId));
-  insist(batch.scheduleId === manifest.scheduleId && pairs.length === 8 && assignments.length === 16 &&
+  const pairCount = manifest.successor && batch.scenario === 'S1' ? 7 : 8;
+  insist(batch.scheduleId === manifest.scheduleId && pairs.length === pairCount && assignments.length === 2 * pairCount &&
     canonical(assignments).equals(canonical(batch.assignments)) &&
-    Number.isSafeInteger(batch.maxStarts) && batch.maxStarts > 0 && batch.maxStarts <= 16,
+    Number.isSafeInteger(batch.maxStarts) && batch.maxStarts > 0 && batch.maxStarts <= assignments.length,
   'Formal batch differs from the exact original scenario block');
 }
 

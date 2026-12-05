@@ -261,6 +261,14 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     JSON.stringify(retained.qualificationExecution) === JSON.stringify(strict.qualificationExecution) &&
     JSON.stringify(retained.productionObserver) === JSON.stringify(strict.productionObserver) &&
     JSON.stringify(retained.configuration) === JSON.stringify(strict.configuration), 'Retained approval differs from execution scope');
+  const { formalSuccessor } = await import('./formal-authorization.mjs');
+  const successor = wrapper.manifest.successor;
+  if (successor || strict.collection === formalSuccessor.collection) {
+    const { verifyFormalSuccessor } = await import('./formal-settlement.mjs');
+    requireCondition(strict.mode === 'formal' && successor && candidate === join(root, 'experiments/results', formalSuccessor.collection),
+      'Incorrect formal successor execution scope');
+    verifyFormalSuccessor(successor, root, strict.collection);
+  }
   let formal;
   if (formalPath !== undefined || formalSha256 !== undefined) {
     requireCondition(strict.formalExecution === 'bounded-batch/v1', 'Missing immutable formal execution policy');
@@ -299,7 +307,12 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     requireCondition(isDigest(record.settlement), 'Missing exact formal settlement profile');
     const profile = readPinned(join(strict.commitmentRoot, strict.collection, 'settlement-' + record.settlement + '.json'));
     requireCondition(sha256(profile) === record.settlement, 'Formal settlement profile bytes differ');
-    formal = { record, sha256: formalSha256, profile: parseRecord(profile), synthetic: syntheticFormal };
+    const settlement = parseRecord(profile);
+    if (successor) {
+      const { verifySuccessorSettlementScope } = await import('./formal-settlement.mjs');
+      verifySuccessorSettlementScope(settlement, root, successor);
+    }
+    formal = { record, sha256: formalSha256, profile: settlement, synthetic: syntheticFormal };
   }
   requireCondition(!syntheticFormal || formal, 'Synthetic formal dependencies require the isolated formal authority');
   const freeze = value => {
