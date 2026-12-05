@@ -85,7 +85,7 @@ export function verifyExecutableClosure({ root, source, requiredPaths, revision,
 
 // The separately selected approval file is authenticated by its raw digest
 // before decoding. The operator verifies the Node and bootstrap bytes first.
-export async function openApprovedCollection({ approvalPath, approvalSha256, bootstrapSha256, candidate, root, substitute, relocatedCandidate, executeQualification = false, syntheticQualification, grantPath, grantSha256, formalPath, formalSha256, syntheticFormal }) {
+export async function openApprovedCollection({ approvalPath, approvalSha256, bootstrapSha256, candidate, root, substitute, relocatedCandidate, executeQualification = false, syntheticQualification, grantPath, grantSha256, formalPath, formalSha256, formalSchema, syntheticFormal }) {
   requireCondition(isDigest(bootstrapSha256) && sha256(readPinned(bootstrapFile)) === bootstrapSha256 &&
     join(root, bootstrapPath) === bootstrapFile, 'Separately expected bootstrap bytes or location differ');
   const readRoot = relocatedCandidate ?? candidate;
@@ -273,10 +273,11 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     const bytes = readPinned(formalPath);
     requireCondition(sha256(bytes) === formalSha256, 'Formal authority bytes differ');
     const record = parseRecord(bytes);
+    requireCondition(formalSchema === undefined || record.schema === formalSchema, 'Incorrect formal authority entry');
     const { validateFormalBatch, validateFormalDecision, hostBoot } = await import('./formal-authorization.mjs');
     const { validateObserverBinding } = await import('./production-database-observation.mjs');
     const { canonical } = await import('./provenance-records.mjs');
-    if (record.schema === 'formal-batch/v1') {
+    if (['formal-batch/v1', 'formal-replacement/v1'].includes(record.schema)) {
       const at = syntheticFormal?.now() ?? process.hrtime.bigint();
       validateFormalBatch(record, strict, wrapper.manifest, at, syntheticFormal?.bootIdentity() ?? hostBoot());
       const template = record.observer;
@@ -336,17 +337,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const executeFormal = extra.length === 3 && extra[0] === '--formal-batch';
   const publishFormalDecision = extra.length === 3 && extra[0] === '--formal-decision';
   const [, path, expected] = extra;
-  const formal = executeFormal || publishFormalDecision;
-  const action = executeFormal ? 'runFormalBatch' : 'publishFormalDecision';
+  const executeReplacement = extra.length === 3 && extra[0] === '--formal-replacement';
+  const formal = executeFormal || executeReplacement || publishFormalDecision;
+  const action = (executeFormal || executeReplacement) ? 'runFormalBatch' : 'publishFormalDecision';
   if (!approvalPath || !approvalSha256 || !candidate || !bootstrapSha256 || (extra.length && !executeQualification && !formal)) {
-    throw new Error('Usage: verified-collection-bootstrap.mjs APPROVAL_FILE APPROVAL_SHA256 CANDIDATE BOOTSTRAP_SHA256 [--qualification GRANT_FILE GRANT_SHA256 | --formal-batch AUTHORITY SHA256 | --formal-decision AUTHORITY SHA256]');
+    throw new Error('Usage: verified-collection-bootstrap.mjs APPROVAL_FILE APPROVAL_SHA256 CANDIDATE BOOTSTRAP_SHA256 [--qualification GRANT_FILE GRANT_SHA256 | --formal-batch AUTHORITY SHA256 | --formal-replacement AUTHORITY SHA256 | --formal-decision AUTHORITY SHA256]');
   }
   // Finish bootstrap module evaluation before loading its coordinator consumer.
   setImmediate(async () => {
     try {
       const collection = await openApprovedCollection({
         approvalPath, approvalSha256, candidate, bootstrapSha256, root: process.cwd(), executeQualification,
-        ...(formal ? { formalPath: path, formalSha256: expected } :
+        ...(formal ? { formalPath: path, formalSha256: expected, formalSchema: executeReplacement ?
+            'formal-replacement/v1' : executeFormal ? 'formal-batch/v1' : 'formal-decision/v1' } :
           executeQualification ? { grantPath: path, grantSha256: expected } : {})
       });
       const result = formal ? await collection[action]() : executeQualification ? await collection.runNext() : collection.inspect();

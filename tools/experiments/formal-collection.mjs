@@ -72,11 +72,12 @@ function attempt(pair, round) {
   };
 }
 
-export function generateCollectionManifest({ seed, gitRevision = null, frozen = null }) {
+export function generateCollectionManifest({ seed, gitRevision = null, frozen = null, protocolRevision = 'Draft v1.2' }) {
   requireCondition(matches(/^(?:[a-f0-9]{2}){1,64}$/, seed), 'Provide an explicit lowercase hex seed (1–64 bytes)');
   requireCondition(gitRevision === null || matches(gitHash, gitRevision), 'Expected a full Git revision');
   const environment = frozen === null ? null : frozenMetadata(frozen);
-  const provenance = { schemaVersion: 1, protocolRevision: 'Draft v1.2', algorithm, seed, gitRevision, frozen: environment };
+  requireCondition(['Draft v1.2', 'Controlled v1.3'].includes(protocolRevision), 'Unknown formal protocol revision');
+  const provenance = { schemaVersion: 1, protocolRevision, algorithm, seed, gitRevision, frozen: environment };
   const scheduleId = 'wc-' + sha256(json(provenance));
   const pairs = Object.keys(runners).flatMap(scenario => {
     const order = ['HC', 'HC', 'HC', 'HC', 'CH', 'CH', 'CH', 'CH'];
@@ -392,7 +393,8 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
   const syntheticFormal = authority?.formal?.synthetic;
   const formalNow = syntheticFormal?.now ?? process.hrtime.bigint;
   const formalBoot = syntheticFormal?.bootIdentity ?? hostBoot;
-  const formalBatch = authority?.formal?.record.schema === 'formal-batch/v1' ? authority.formal.record : undefined;
+  const formalBatch = ['formal-batch/v1', 'formal-replacement/v1'].includes(authority?.formal?.record.schema)
+    ? authority.formal.record : undefined;
   const authorizedDecision = authority?.formal?.record.schema === 'formal-decision/v1' ? authority.formal.record : undefined;
   function readFormalEvidence(kind, sha256) {
     requireCondition(matches(hexDigest, sha256), 'Formal evidence digest required');
@@ -409,6 +411,18 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
     return retained;
   }
 
+  function verifyReplacementScope(batch, trial, snapshot, chain) {
+    const decision = chain.find(item => item.id === batch.expectedHead);
+    const event = decision && snapshot.events[decision.record.count - 1];
+    const pair = manifest.pairs.find(entry => entry.pairId === trial.pairId);
+    requireCondition(pair && [2, 3].includes(trial.round) && batch.maxStarts === 2 &&
+      decision?.record.kind === 'decision' && event?.type === 'pair_decision' && event.decision === 'replace' &&
+      decision.record.associated === batch.decisionSha256 &&
+      event.attemptId === attempt(pair, trial.round - 1).attemptId &&
+      isDeepStrictEqual(batch.assignments, attempt(pair, trial.round).arms.map(arm => arm.trialId)),
+    'Replacement scope differs from the authenticated replacement decision');
+  }
+
   function verifyFormalDispatch(event, snapshot, chain) {
     const sha256 = event.formalDispatchSha256;
     const grant = readFormalEvidence('formal-dispatch', sha256);
@@ -418,7 +432,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
     requireCondition(exactFields(grant, 'schema batchSha256 approvalId expectedHead trial settlementSha256 session pre') &&
       grant.schema === 'formal-dispatch/v1' && grant.approvalId === authority.approvalId &&
       grant.expectedHead === admitted?.record.predecessor && isDeepStrictEqual(JSON.parse(JSON.stringify(grant.trial)), event.trial) &&
-      batch.schema === 'formal-batch/v1' && batch.approvalId === authority.approvalId &&
+      ['formal-batch/v1', 'formal-replacement/v1'].includes(batch.schema) && batch.approvalId === authority.approvalId &&
       batch.collection === authority.collection && batch.candidate === authority.logicalRoot &&
       batch.commitmentRoot === authority.commitmentRoot && batch.environmentSha256 === authority.environmentSha256 &&
       batch.manifestSha256 === authority.manifestSha256 && batch.scheduleId === manifest.scheduleId &&
@@ -430,10 +444,11 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       ['epoch','environmentSha256','observerDigest','placement','runtime','executionUser','expected'].every(key =>
         canonical(grant.pre[key]).equals(canonical(batch.observer[key])) &&
         canonical(grant.pre[key]).equals(canonical(authority.productionObserver[key]))) &&
-      canonical(batch.assignments).equals(canonical(manifest.pairs.filter(p=>p.scenario===batch.scenario)
-        .flatMap(p=>p.original.arms.map(t=>t.trialId)))) &&
+      (batch.schema === 'formal-replacement/v1' || canonical(batch.assignments).equals(canonical(
+        manifest.pairs.filter(p=>p.scenario===batch.scenario).flatMap(p=>p.original.arms.map(t=>t.trialId))))) &&
       chain.some(item => item.id === batch.expectedHead && item.record.count < event.sequence),
     'Formal dispatch evidence differs from the authenticated scope');
+    if (batch.schema === 'formal-replacement/v1') verifyReplacementScope(batch, event.trial, snapshot, chain);
     const previous = snapshot.events.slice(0,event.sequence-1).filter(x=>x.type==='start').map(x=>x.trial.trialId);
     checkNextFormalArm(batch, previous, event.trial, BigInt(grant.pre.issued), grant.pre.runtime.bootId);
     const settlement=verifyFormalSettlementLink(grant.settlementSha256,batch,event.trial.trialId,grant.expectedHead);
@@ -703,6 +718,13 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           const snapshot = load();
           checkAuthority(snapshot);
           const next = inspectState(snapshot.state);
+          if (formalBatch.schema === 'formal-replacement/v1' && verifiedHead === formalBatch.expectedHead) {
+            requireCondition(next.status === 'planned' && next.trial.position === 1 &&
+              snapshot.state.round.arms.every(arm => !exists(join(evidenceRoot, arm.trialId))),
+            'Replacement requires two fresh evidence directories and its first eligible arm');
+            verifyReplacementScope(formalBatch, next.trial, snapshot,
+              authority.store.resolveHead(snapshot.bytes, verifiedHead).chain);
+          }
           if (next.status !== 'planned') { stopReason = next.status; break; }
           const originalStarts = snapshot.events.filter(x => x.type === 'start').map(x => x.trial.trialId);
           const completed = originalStarts.filter(id => formalBatch.assignments.includes(id)).length;

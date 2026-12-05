@@ -1171,9 +1171,9 @@ for (const variant of cases) {
       assert.equal(launches,2*invocations-1);
       const names=readdirSync(join(candidate,'ledger')).sort();
       const intent=JSON.parse(readFileSync(join(candidate,'ledger',names.at(-1))));
-      assert.equal(names.length,3*(invocations-1)+2);
+      assert.equal(names.length,3*(invocations-1)+2+(variant==='formal-replace'&&invocations>2?1:0));
       assert.equal(intent.type,'dispatch_intent');
-      if(formal)trial=arms.find(a=>a.trialId===trialId);
+      if(formal)trial=arms.find(a=>a.trialId===trialId)??JSON.parse(readFileSync(join(candidate,'ledger',names.at(-2)))).trial;
       if(formal)assert.match(intent.formalDispatchSha256,/^[a-f0-9]{64}$/);
       if(chain) assert.match(intent.qualificationGrantSha256,/^[a-f0-9]{64}$/);
       time+=variant==='post-early'?119000000000n:variant==='post-late'?181000000000n:120000000000n;
@@ -1288,9 +1288,34 @@ for (const variant of cases) {
           assert.equal(next.round,2);
           assert.equal(next.arm,assigned.arms[0].arm);
           assert.notEqual(next.trialId,assigned.arms[0].trialId);
+          const replacementApproval=canonical({...JSON.parse(approval),expectedHead:result.head});
+          const replacementPath=join(base,collection+'-replacement.json');
+          writeFileSync(replacementPath,replacementApproval);
+          const selectReplacement=async (data,schema='formal-replacement/v1')=>{
+            const bytes=canonical(data),formalSha256=digest(bytes),name='formal-authority-'+formalSha256+'.json';
+            publishOnce(evroot,name,bytes);
+            return openApprovedCollection({...readOnly,approvalPath:replacementPath,approvalSha256:digest(replacementApproval),
+              formalPath:join(evroot,name),formalSha256,formalSchema:schema,syntheticFormal});
+          };
+          const replacement={...batch,schema:'formal-replacement/v1',expectedHead:result.head,
+            issued:String(time),expires:String(time+300000000000n),
+            assignments:assigned.arms.map(a=>a.trialId.replace('-r01-','-r02-')),
+            decisionSha256:digest(readFileSync(join(candidate,'ledger','000007.json')))};
+          await assert.rejects(selectReplacement({...replacement,issued:String(time+1n)}),/premature/);
+          await assert.rejects(selectReplacement({...replacement,decisionSha256:hash},'formal-batch/v1'),/Incorrect formal authority entry/);
+          const wrong=await selectReplacement({...replacement,decisionSha256:'1'.repeat(64)});
+          await assert.rejects(wrong.runFormalBatch(),/authenticated replacement decision/);
+          const reordered=await selectReplacement({...replacement,assignments:[...replacement.assignments].reverse()});
+          await assert.rejects(reordered.runFormalBatch(),/authenticated replacement decision/);
+          assert.equal(invocations,2);
+          const selected=await selectReplacement(replacement);
+          const replacementResult=await selected.runFormalBatch();
+          assert.equal(invocations,4,JSON.stringify(replacementResult));
+          assert.deepEqual(replacementResult.terminals.map(t=>t.trialId),replacement.assignments);
+          assert.equal(selected.verificationSnapshot().formalBindings.size,4);
         }else assert.equal(next.pairId,manifest.pairs[1].pairId);
       }
-      assert.equal(invocations,2);
+      assert.equal(invocations,variant==='formal-replace'?4:2);
     }
     for(const n of readdirSync(join(root,'experiments/results'))) rmSync(join(root,'experiments/results',n),{recursive:true});
     console.log(JSON.stringify({variant,invocations,launches,head:result.head}));

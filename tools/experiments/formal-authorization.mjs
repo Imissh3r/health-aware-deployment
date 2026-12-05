@@ -30,10 +30,18 @@ export function checkFormalScope(authorization, approval) {
 }
 
 export function validateFormalBatch(batch, approval, manifest, at, boot) {
-  insist(exactFields(batch, 'schema collection candidate commitmentRoot approvalId manifestSha256 environmentSha256 expectedHead revision sourceSha256 operator scheduleId scenario assignments maxStarts boot issued expires observer settlement') &&
-    batch.schema === 'formal-batch/v1', 'Invalid formal batch record');
+  const replacement = batch?.schema === 'formal-replacement/v1';
+  insist(exactFields(batch, 'schema collection candidate commitmentRoot approvalId manifestSha256 environmentSha256 expectedHead revision sourceSha256 operator scheduleId scenario assignments maxStarts boot issued expires observer settlement' + (replacement ? ' decisionSha256' : '')) &&
+    (replacement || batch.schema === 'formal-batch/v1'), 'Invalid formal batch record');
   checkFormalScope(batch, approval);
   checkBatchWindow(batch, at, boot);
+  if (replacement) {
+    insist(batch.scheduleId === manifest.scheduleId && ['S1','S2','S3'].includes(batch.scenario) &&
+      isDigest(batch.decisionSha256) && Array.isArray(batch.assignments) && batch.assignments.length === 2 &&
+      batch.assignments.every(isId) && new Set(batch.assignments).size === 2 && batch.maxStarts === 2,
+    'Invalid separately scoped replacement pair');
+    return;
+  }
   const pairs = manifest.pairs?.filter(pair => pair.scenario === batch.scenario) ?? [];
   const assignments = pairs.flatMap(pair => pair.original.arms.map(arm => arm.trialId));
   insist(batch.scheduleId === manifest.scheduleId && pairs.length === 8 && assignments.length === 16 &&
@@ -47,7 +55,7 @@ export function checkNextFormalArm(batch, starts, trial, at, boot) {
   const consumed = starts.filter(id => batch.assignments.includes(id));
   insist(consumed.length < batch.maxStarts, 'Formal batch start cap exhausted');
   insist(consumed.every((id, i) => id === batch.assignments[i]) &&
-    trial?.trialId === batch.assignments[consumed.length] && trial.round === 1 &&
+    trial?.trialId === batch.assignments[consumed.length] && (batch.schema === 'formal-replacement/v1' ? [2, 3].includes(trial.round) : trial.round === 1) &&
     trial.scenario === batch.scenario,
   'Next formal assignment is outside the authorized unconsumed prefix');
   return consumed.length;
