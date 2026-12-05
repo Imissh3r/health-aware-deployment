@@ -21,7 +21,7 @@ export const executablePaths = Object.freeze([
   ...['conventional-release', 'deployment-state', 'init-nginx-runtime', 'monitor', 'nginx-routing',
     'observe-proxy', 'probe', 'promote', 'rollback', 'validate'].map(file => 'tools/controller/' + file + '.mjs'),
   ...['analyze-workflow-collection.mjs', 'database-observer-adapter.mjs', 'database-observer-qualification.mjs',
-    'production-database-observation.mjs', 'formal-collection.mjs', 'formal-evidence-contract.json',
+    'production-database-observation.mjs', 'formal-authorization.mjs', 'formal-settlement.mjs', 'formal-collection.mjs', 'formal-evidence-contract.json',
     'provenance-admission.mjs', 'provenance-contract.mjs', 'provenance-receipts.mjs', 'provenance-records.mjs',
     'provenance-seal.mjs', 'rehearsal-environment.mjs', 'run-formal-faulty-candidate.mjs',
     'run-formal-healthy-release.mjs', 'run-formal-post-rollout-degradation.mjs',
@@ -85,7 +85,7 @@ export function verifyExecutableClosure({ root, source, requiredPaths, revision,
 
 // The separately selected approval file is authenticated by its raw digest
 // before decoding. The operator verifies the Node and bootstrap bytes first.
-export async function openApprovedCollection({ approvalPath, approvalSha256, bootstrapSha256, candidate, root, substitute, relocatedCandidate, executeQualification = false, syntheticQualification, grantPath, grantSha256 }) {
+export async function openApprovedCollection({ approvalPath, approvalSha256, bootstrapSha256, candidate, root, substitute, relocatedCandidate, executeQualification = false, syntheticQualification, grantPath, grantSha256, formalPath, formalSha256, syntheticFormal }) {
   requireCondition(isDigest(bootstrapSha256) && sha256(readPinned(bootstrapFile)) === bootstrapSha256 &&
     join(root, bootstrapPath) === bootstrapFile, 'Separately expected bootstrap bytes or location differ');
   const readRoot = relocatedCandidate ?? candidate;
@@ -232,6 +232,11 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     fixtureKeys.map(key => [key, syntheticQualification[key]])));
   requireCondition(!synthetic || (executeQualification && qualification &&
     fixtureKeys.every(key => typeof synthetic[key] === 'function')), 'Unapproved synthetic execution scope');
+  if (strict.formalExecution !== undefined) {
+    requireCondition(strict.mode === 'formal' && strict.formalExecution === 'bounded-batch/v1',
+      'Invalid formal execution policy');
+    fields.push('formalExecution');
+  }
   if (strict.productionObserver !== undefined) {
     const { validateProductionObserver } = await import('./production-database-observation.mjs');
     validateProductionObserver(strict.productionObserver, { mode: strict.mode, assignments: strict.assignments,
@@ -251,11 +256,51 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
   const retained = store.loadApproval();
   requireCondition(retained.mode === approval.mode && retained.manifestSha256 === approval.manifestSha256 &&
     retained.environmentSha256 === approval.environmentSha256 && retained.exerciseMode === approval.exerciseMode &&
-    retained.contractSha256 === strict.contractSha256 &&
+    retained.contractSha256 === strict.contractSha256 && retained.formalExecution === strict.formalExecution &&
     JSON.stringify(retained.reviewers) === JSON.stringify(strict.reviewers) &&
     JSON.stringify(retained.qualificationExecution) === JSON.stringify(strict.qualificationExecution) &&
     JSON.stringify(retained.productionObserver) === JSON.stringify(strict.productionObserver) &&
     JSON.stringify(retained.configuration) === JSON.stringify(strict.configuration), 'Retained approval differs from execution scope');
+  let formal;
+  if (formalPath !== undefined || formalSha256 !== undefined) {
+    requireCondition(strict.formalExecution === 'bounded-batch/v1', 'Missing immutable formal execution policy');
+    const isolated = syntheticFormal && [root, candidate, approvalPath, strict.commitmentRoot].every(insideTemporary) &&
+      ['run','launch','runtime','now','bootIdentity','metadata','settle'].every(key=>typeof syntheticFormal[key]==='function');
+    requireCondition((syntheticFormal ? isolated : root === comparison) && strict.mode === 'formal' && !substitute && relocatedCandidate === undefined &&
+      !executeQualification && !syntheticQualification && scopeId(strict.collection) && isDigest(formalSha256) &&
+      formalPath === join(strict.commitmentRoot, strict.collection, 'formal-authority-' + formalSha256 + '.json'),
+    'Expected separately selected retained formal authority');
+    const bytes = readPinned(formalPath);
+    requireCondition(sha256(bytes) === formalSha256, 'Formal authority bytes differ');
+    const record = parseRecord(bytes);
+    const { validateFormalBatch, validateFormalDecision, hostBoot } = await import('./formal-authorization.mjs');
+    const { validateObserverBinding } = await import('./production-database-observation.mjs');
+    const { canonical } = await import('./provenance-records.mjs');
+    if (record.schema === 'formal-batch/v1') {
+      const at = syntheticFormal?.now() ?? process.hrtime.bigint();
+      validateFormalBatch(record, strict, wrapper.manifest, at, syntheticFormal?.bootIdentity() ?? hostBoot());
+      const template = record.observer;
+      const observerFields = 'epoch environmentSha256 observerDigest placement runtime executionUser expected';
+      requireCondition(strict.productionObserver && template && template.runtime?.bootId === record.boot &&
+        template.runtime.runtimeSha256 === strict.execution.runtime.sha256 &&
+        template.environmentSha256 === strict.environmentSha256 &&
+        exactKeys(template, observerFields) && observerFields.split(' ').every(key =>
+          canonical(template[key]).equals(canonical(strict.productionObserver[key]))),
+      'Unapproved formal observation template');
+      validateObserverBinding({ ...template, schema: 'production-database-observation/v1',
+        attemptId: 'template', challenge: 'template', trialId: record.assignments[0],
+        driverRunId: record.assignments[0] + '-driver', session: 'template', issued: at.toString(),
+        expires: (at + 1n).toString() }, record.assignments, strict.execution.source);
+    } else {
+      validateFormalDecision(record, strict);
+      requireCondition(strict.productionObserver, 'Decision requires an approved runtime identity');
+    }
+    requireCondition(isDigest(record.settlement), 'Missing exact formal settlement profile');
+    const profile = readPinned(join(strict.commitmentRoot, strict.collection, 'settlement-' + record.settlement + '.json'));
+    requireCondition(sha256(profile) === record.settlement, 'Formal settlement profile bytes differ');
+    formal = { record, sha256: formalSha256, profile: parseRecord(profile), synthetic: syntheticFormal };
+  }
+  requireCondition(!syntheticFormal || formal, 'Synthetic formal dependencies require the isolated formal authority');
   const freeze = value => {
     if (value && typeof value === 'object') {
       for (const child of Object.values(value)) freeze(child);
@@ -267,16 +312,17 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
   authority.set(context, Object.freeze({ root: readRoot, logicalRoot: candidate, mode: approval.mode,
     manifestSha256: approval.manifestSha256, assignments: Object.freeze([...approval.assignments]),
     store, expectedHead: approval.expectedHead, environmentSha256: approval.environmentSha256,
-    exerciseMode: approval.exerciseMode, reviewers: Object.freeze(strict.reviewers ?? []), observerDigest: (qualification?.pre ?? strict.qualificationExecution?.pre ?? strict.productionObserver)?.observerDigest ??
+    exerciseMode: approval.exerciseMode, reviewers: Object.freeze(strict.reviewers ?? []), observerDigest: (formal?.record.observer ?? qualification?.pre ?? strict.qualificationExecution?.pre ?? strict.productionObserver)?.observerDigest ??
       approval.execution.source['tools/experiments/rehearsal-environment.mjs'], git: strict.execution.git,
-    contractSha256: strict.contractSha256, sourceRevision: approval.execution.revision,
-    productionObserver: freeze(strict.productionObserver), qualification: freeze(qualification), qualificationGrantSha256: detachedGrant ? grantSha256 : undefined,
+    contractSha256: strict.contractSha256, sourceRevision: approval.execution.revision, source: freeze(strict.execution.source),
+    sourceSha256: sha256((await import('./provenance-records.mjs')).canonical(strict.execution.source)),
+    formal: freeze(formal), formalExecution: strict.formalExecution, productionObserver: freeze(strict.productionObserver), qualification: freeze(qualification), qualificationGrantSha256: detachedGrant ? grantSha256 : undefined,
     approvalId: strict.approvalId, commitmentRoot: strict.commitmentRoot, collection: strict.collection,
     syntheticQualification: synthetic,
     observerRecordRoot: join(strict.commitmentRoot, strict.collection), substitute }));
   const { openVerifiedCollection } = await import('./formal-collection.mjs');
   const collection = await openVerifiedCollection(readRoot, context);
-  if (qualification) collection.inspect();
+  if (qualification || formal) collection.inspect();
   return collection;
 }
 
@@ -287,17 +333,23 @@ export async function inspectApprovedCollection(input) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [approvalPath, approvalSha256, candidate, bootstrapSha256, ...extra] = process.argv.slice(2);
   const executeQualification = extra.length === 3 && extra[0] === '--qualification';
-  const [, grantPath, grantSha256] = extra;
-  if (!approvalPath || !approvalSha256 || !candidate || !bootstrapSha256 || (extra.length && !executeQualification)) {
-    throw new Error('Usage: verified-collection-bootstrap.mjs APPROVAL_FILE APPROVAL_SHA256 CANDIDATE BOOTSTRAP_SHA256 [--qualification GRANT_FILE GRANT_SHA256]');
+  const executeFormal = extra.length === 3 && extra[0] === '--formal-batch';
+  const publishFormalDecision = extra.length === 3 && extra[0] === '--formal-decision';
+  const [, path, expected] = extra;
+  const formal = executeFormal || publishFormalDecision;
+  const action = executeFormal ? 'runFormalBatch' : 'publishFormalDecision';
+  if (!approvalPath || !approvalSha256 || !candidate || !bootstrapSha256 || (extra.length && !executeQualification && !formal)) {
+    throw new Error('Usage: verified-collection-bootstrap.mjs APPROVAL_FILE APPROVAL_SHA256 CANDIDATE BOOTSTRAP_SHA256 [--qualification GRANT_FILE GRANT_SHA256 | --formal-batch AUTHORITY SHA256 | --formal-decision AUTHORITY SHA256]');
   }
   // Finish bootstrap module evaluation before loading its coordinator consumer.
   setImmediate(async () => {
     try {
       const collection = await openApprovedCollection({
-        approvalPath, approvalSha256, candidate, bootstrapSha256, root: process.cwd(), executeQualification, grantPath, grantSha256
+        approvalPath, approvalSha256, candidate, bootstrapSha256, root: process.cwd(), executeQualification,
+        ...(formal ? { formalPath: path, formalSha256: expected } :
+          executeQualification ? { grantPath: path, grantSha256: expected } : {})
       });
-      const result = executeQualification ? await collection.runNext() : collection.inspect();
+      const result = formal ? await collection[action]() : executeQualification ? await collection.runNext() : collection.inspect();
       console.log(JSON.stringify(result));
     } catch (error) {
       console.error(error.message);

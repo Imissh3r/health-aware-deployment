@@ -11,6 +11,7 @@ import { indexIdentity, verifyFixtureArtifacts, verifyPartialRunnerSeal, verifyR
 import { inspectApprovedTrialContract } from './provenance-contract.mjs';
 import { openApprovedCollection } from './verified-collection-bootstrap.mjs';
 import { classifyWorkflowClient } from './workflow-client-classifier.mjs';
+import { validateObserverBinding } from './production-database-observation.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -718,13 +719,26 @@ export async function auditApprovedWorkflowCollection(directory, approval) {
       throw new Error('Missing approved observation or dispatch binding');
     }
     const before = parseRecord(readVerified(root, 'observation-' + start.observationId + '.json'));
+    const formal = context.formalBindings?.get(trial.trialId);
+    if(context.formalBindings && !formal) throw new Error('Missing authenticated formal dispatch');
+    const checkFormalPhase = (binding, observation) => {
+      validateObserverBinding(binding, [trial.trialId], context.observerSource);
+      if (!['attemptId','challenge','trialId','driverRunId','session','epoch','observerDigest']
+        .every(key=>binding[key]===observation[key]) || binding.runtime.bootId!==observation.boot ||
+        binding.environmentSha256!==identity('approved-environment',observation.facts) ||
+        BigInt(binding.issued)>BigInt(observation.earliest) || BigInt(binding.expires)<BigInt(observation.completed) ||
+        BigInt(binding.expires)-BigInt(binding.issued)>60_000_000_000n) {
+        throw new Error('Formal observer phase differs from its retained binding');
+      }
+    };
+    if(formal)checkFormalPhase(formal.pre,before);
     validateObservationScope(before, trial);
     verifyEnvironmentEpoch(before, { fixture: context.mode === 'fixture' });
     if (terminal.dispatchGate || terminal.type === 'outcome' || terminal.artifactIndexId) {
       verifyDispatchGate(terminal.dispatchGate, before, start.observationId,
         hash(verifiedLedger.records[start.sequence - 1]), dispatch);
     }
-    if (identity('observation', before) !== start.observationId || before.observerDigest !== context.observerDigest ||
+    if (identity('observation', before) !== start.observationId || before.observerDigest !== (formal?.pre.observerDigest ?? context.observerDigest) ||
         identity('approved-environment', before.facts) !== context.environmentSha256 ||
         observationAttempts.has(before.attemptId) || challenges.has(before.challenge)) {
       throw new Error('Approved observation identity differs');
@@ -742,10 +756,26 @@ export async function auditApprovedWorkflowCollection(directory, approval) {
       throw new Error('Committed runner seal differs');
     }
     const prefix = join(collectionEvidenceDirectory(context.mode), trial.trialId);
+    const verifyFormalPost = afterBytes => {
+      if (!formal) return;
+      if (!isDigest(terminal.formalPostSha256)) throw new Error('Missing formal post-observation binding');
+      const raw=readVerified(context.observerRecordRoot,'formal-post-'+terminal.formalPostSha256+'.json');
+      if(hash(raw)!==terminal.formalPostSha256)throw new Error('Formal post-observation binding bytes differ');
+      const post=parseRecord(raw);
+      const after=parseRecord(afterBytes);
+      checkFormalPhase(post,after);
+      if(post.attemptId===formal.pre.attemptId||post.challenge===formal.pre.challenge||
+        !['runtime','placement','expected','executionUser'].every(key=>canonical(post[key]).equals(canonical(formal.pre[key])))){
+        throw new Error('Formal post-observation identity differs or was reused');
+      }
+    };
     if (seal.disposition === 'partial') {
       const partial = verifyPartialRunnerSeal(seal, { collection: root }, prefix, trial.trialId);
       const afterBytes = partial.get(prefix + '/post-arm-observation.json');
-      if (afterBytes) verifyApprovedPostArm(afterBytes, before, trial, context, terminal.dispatchGate);
+      if (afterBytes) {
+        verifyApprovedPostArm(afterBytes, before, trial, context, terminal.dispatchGate);
+        verifyFormalPost(afterBytes);
+      }
       const eventBytes = partial.get(prefix + '/events.jsonl');
       const summaryBytes = partial.get(prefix + '/summary.json');
       // A closed writer's retained records can contradict the modern contract
@@ -767,6 +797,7 @@ export async function auditApprovedWorkflowCollection(directory, approval) {
     const afterBytes = bytes.get(prefix + '/post-arm-observation.json');
     if (!afterBytes) throw new Error('Missing bound post-arm observation');
     verifyApprovedPostArm(afterBytes, before, trial, context, terminal.dispatchGate);
+    verifyFormalPost(afterBytes);
     const summary = JSON.parse(decoder.decode(bytes.get(prefix + '/summary.json')));
     const trialEvents = jsonl(decoder.decode(bytes.get(prefix + '/events.jsonl')));
     verifyApprovedOperatorLifecycle(trialEvents, summary);

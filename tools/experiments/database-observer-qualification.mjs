@@ -192,10 +192,10 @@ export async function verifiedObserverTransport(context, phase = 'pre') {
   const { verifiedExecutionScope } = await import('./verified-collection-bootstrap.mjs');
   const scope = verifiedExecutionScope(context);
   check(['pre', 'post'].includes(phase) && !scope?.substitute && !scope?.syntheticQualification &&
-    ((scope?.mode === 'formal' && phase === 'pre' && scope.productionObserver) ||
+    ((scope?.mode === 'formal' && (scope.formal?.record.observer || (phase === 'pre' && scope.productionObserver))) ||
       (scope?.mode === 'qualification' && scope.qualification?.[phase])),
     'Verified production observer scope required');
-  const approval = (scope.qualification?.[phase] ?? scope.productionObserver).runtime;
+  const approval = (scope.qualification?.[phase] ?? scope.formal?.record.observer ?? scope.productionObserver).runtime;
   const guard = () => {
     check(!Object.keys(process.env).some(key => /^(DOCKER_|PG|GIT_|LD_|NODE_)/.test(key) ||
       ['BASH_ENV','ENV'].includes(key)), 'Unapproved observer execution environment');

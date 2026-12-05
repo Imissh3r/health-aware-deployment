@@ -1051,7 +1051,7 @@ esac
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { arch, platform } from 'node:os';
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, statSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { openApprovedCollection } from './tools/experiments/verified-collection-bootstrap.mjs';
 import { initializeCollection, generateRehearsalManifest, generateCollectionManifest } from './tools/experiments/formal-collection.mjs';
@@ -1088,15 +1088,17 @@ delete record.systemIdentity;
 const placement = { docker: '/usr/bin/docker', context: 'default', endpoint: 'unix:///var/run/docker.sock',
   psql: '/usr/bin/psql', timeout: '/usr/bin/timeout', socket: '/var/run/postgresql', port: 5432,
   container: databaseTarget.container, image: databaseTarget.image, role: databaseTarget.role, observerOid: databaseTarget.observerOid };
-const cases = ['chain','chain-hold','ok','post-absent','post-early','post-late','no-grant','fixture','formal','relabeled','relocated','root','project','assignment','e5',
+const cases = ['formal-batch','formal-expiry','formal-retain','formal-replace','formal-adverse','chain','chain-hold','ok','post-absent','post-early','post-late','no-grant','fixture','formal','relabeled','relocated','root','project','assignment','e5',
   'detached','source','head','retained','stale','boot','epoch','observer-hold','producer-hold','ownership-hold','intent-loss'];
 for (const variant of cases) {
+  const formal = variant.startsWith('formal-');
   const chain = variant.startsWith('chain');
+  const accountable = chain || formal;
   const collection = 'd5-' + variant;
   const candidate = join(root,'experiments/results',collection);
   mkdirSync(join(root,'experiments/results'),{recursive:true});
   const commitmentRoot = join(base,collection);
-  const mode = variant === 'fixture' || variant === 'formal' ? variant : 'qualification';
+  const mode = formal ? 'formal' : variant === 'fixture' || variant === 'formal' ? variant : 'qualification';
   const manifest = mode === 'formal' ? generateCollectionManifest({ seed:'01',gitRevision:revision,frozen }) :
     generateRehearsalManifest({ sessionId:'d5',gitRevision:revision,frozen,arms:chain ? [
       {scenario:'S3',arm:'H'},{scenario:'S3',arm:'C'},{scenario:'S3',arm:'C'},
@@ -1122,7 +1124,11 @@ for (const variant of cases) {
   if(variant==='root') grant.collection=base;
   if(variant==='project') grant.project='wrong';
   if(variant==='assignment') grant.trialId='wrong';
-  if(!chain && !['no-grant','retained'].includes(variant)) retained.qualificationExecution=grant;
+  if(!accountable && !['no-grant','retained'].includes(variant)) retained.qualificationExecution=grant;
+  if(formal){
+    retained.formalExecution='bounded-batch/v1';
+    retained.productionObserver=phase('decision-runtime','0','1');
+  }
   const approvalId=identity('approval',retained);
   mkdirSync(join(commitmentRoot,collection,'commitments'),{recursive:true});
   publishOnce(commitmentRoot,collection+'/approval.json',canonical(retained));
@@ -1132,7 +1138,7 @@ for (const variant of cases) {
   const expectedHead=store.retain({approval:approvalId,collection,kind:'genesis',count:0,sequence:1,
     predecessor:null,prefix:ledgerPrefix([],0),associated:null,producer:'fixture',retainedAt:start},[],null).id;
   const approval=canonical({...retained,mode:variant==='relabeled'?'formal':mode,
-    ...(!chain&&variant!=='no-grant'&&{qualificationExecution:grant}),schema:'execution-approval/v1',approvalId,
+    ...(!accountable&&variant!=='no-grant'&&{qualificationExecution:grant}),schema:'execution-approval/v1',approvalId,
     expectedHead:variant==='head'?'0'.repeat(64):expectedHead,candidate,commitmentRoot,assignments:arms.map(a=>a.trialId),
     execution:{git,gitSha256:digest(readFileSync(git)),revision,source:variant==='source'?{...source,'compose.yaml':hash}:source,
       launch:{cwd:root},runtime:{execPath:process.execPath,node:process.version,sha256:runtimeSha256}}});
@@ -1145,7 +1151,7 @@ for (const variant of cases) {
     runtime:async()=>snapshot,
     launch(){
       launches++;
-      assert(launches%2===1 ? time-baseTick<60000000000n : time-baseTick>=120000000000n);
+      if(!formal)assert(launches%2===1 ? time-baseTick<60000000000n : time-baseTick>=120000000000n);
       const child=new EventEmitter();
       for (const k of ['stdin','stdout','stderr']) child[k]=new EventEmitter();
       child.kill=()=>queueMicrotask(()=>child.emit('close',null,'SIGKILL'));
@@ -1167,18 +1173,21 @@ for (const variant of cases) {
       const intent=JSON.parse(readFileSync(join(candidate,'ledger',names.at(-1))));
       assert.equal(names.length,3*(invocations-1)+2);
       assert.equal(intent.type,'dispatch_intent');
+      if(formal)trial=arms.find(a=>a.trialId===trialId);
+      if(formal)assert.match(intent.formalDispatchSha256,/^[a-f0-9]{64}$/);
       if(chain) assert.match(intent.qualificationGrantSha256,/^[a-f0-9]{64}$/);
       time+=variant==='post-early'?119000000000n:variant==='post-late'?181000000000n:120000000000n;
       const directory=join(evidenceRoot,trialId);mkdirSync(directory);
-      const result={trialId,arm,directory,scenario:trial.scenario,runId:trial.driverRunId,nextArmAllowed:chain,
-        validity:{status:'invalid',issues:['synthetic']},
-        cleanup:{status:chain?'completed':'not_required'},
-        reset:chain?{status:'verified',event:{event:'reset_verified',evidence:'synthetic'}}:{status:'not_verified'}};
+      const result={trialId,arm,directory,scenario:trial.scenario,runId:trial.driverRunId,nextArmAllowed:accountable,
+        validity:formal && !(['formal-retain','formal-replace'].includes(variant)&&invocations===2)
+          ?{status:'valid',issues:[]}:{status:'invalid',issues:['synthetic']},
+        cleanup:{status:accountable?'completed':'not_required'},
+        reset:accountable?{status:'verified',event:{event:'reset_verified',evidence:'synthetic'}}:{status:'not_verified'}};
       writeFileSync(join(directory,'summary.json'),JSON.stringify(result));
       writeFileSync(join(directory,'classifier.json'),'{}');
       const events=[{event:'trial_started',trialId,runId:trial.driverRunId,frozen},{event:'runner_error'}];
       const accounting=accountRunnerEvidence({deploy:()=>({exitCode:0})},trial.scenario,trialId,producerHandoff);
-      if(chain && variant!=='chain-hold'){
+      if(accountable && variant!=='chain-hold'){
         const id=trialId+'-deployment';
         const linked=join(candidate,'controller-evidence',id);
         mkdirSync(linked,{recursive:true});
@@ -1193,11 +1202,100 @@ for (const variant of cases) {
       }
       writeFileSync(join(directory,'events.jsonl'),events.map(event=>JSON.stringify(event)).join('\\n')+'\\n');
       accounting.finish(result,!['producer-hold','chain-hold'].includes(variant));
+      if(variant==='formal-expiry')time=400000000000n;
       return result;
     }
   };
   const input={root,candidate,approvalPath,approvalSha256:variant==='detached'?hash:digest(approval),
     bootstrapSha256:source['tools/experiments/verified-collection-bootstrap.mjs'],executeQualification:true,syntheticQualification};
+  if(formal){
+    const evroot=join(commitmentRoot,collection);
+    const rootIdentity=path=>{
+      const s=statSync(path);
+      return {path,device:s.dev,inode:s.ino,uid:s.uid,gid:s.gid,mode:(s.mode&511).toString(8).padStart(4,'0')};
+    };
+    const historical={};
+    for(const name of readdirSync(join(root,'experiments/results'))){
+      const r=join(root,'experiments/results',name);
+      if(r===candidate)continue;
+      throw Error('Unexpected synthetic scope');
+    }
+    const backup=join(base,collection+'-backup'),reports=join(base,collection+'-reports');
+    mkdirSync(backup);mkdirSync(reports);
+    const active={candidate,commitmentRoot,backup,reports};
+    const profile=canonical({schema:'formal-settlement-profile/v1',
+      roots:Object.values(active).map(rootIdentity),active,historical,records:{},absent:[],observerRoots:[evroot]});
+    const settlement=digest(profile);
+    publishOnce(commitmentRoot,collection+'/settlement-'+settlement+'.json',profile);
+    const {epoch,environmentSha256:approvedEnvironment,observerDigest,placement,runtime,executionUser,expected}=phase('template','0','1');
+    const batch={schema:'formal-batch/v1',collection,candidate,commitmentRoot,approvalId,manifestSha256,environmentSha256,
+      expectedHead,revision,sourceSha256:digest(canonical(source)),operator:'fixture',scheduleId:manifest.scheduleId,
+      scenario:'S1',assignments:manifest.pairs.filter(p=>p.scenario==='S1').flatMap(p=>p.original.arms.map(t=>t.trialId)),
+      maxStarts:2,boot,issued:'0',expires:'300000000000',observer:{epoch,environmentSha256:approvedEnvironment,observerDigest,placement,runtime,executionUser,expected},settlement};
+    const bytes=canonical(batch), formalSha256=digest(bytes), formalPath=join(evroot,'formal-authority-'+formalSha256+'.json');
+    publishOnce(evroot,'formal-authority-'+formalSha256+'.json',bytes);
+    const syntheticFormal={...syntheticQualification,settle({authorization:a,expectedHead,subject}){
+      return {schema:'formal-settlement/v1',status:'clear',collection:a.collection,candidate:a.candidate,commitmentRoot:a.commitmentRoot,
+        approvalId:a.approvalId,environmentSha256:a.environmentSha256,expectedHead,subject,boot,
+        historicalVerified:true,rootsVerified:true,ownershipClear:true,observerClear:true,workSettled:true};
+    }};
+    const {executeQualification,syntheticQualification:unused,...readOnly}=input;
+    const view=await openApprovedCollection(readOnly);
+    await assert.rejects(view.runNext(),/locked/);
+    const c=await openApprovedCollection({...readOnly,formalPath,formalSha256,syntheticFormal});
+    await assert.rejects(c.publishFormalDecision(),/decision authority/);
+    const result=await c.runFormalBatch();
+    assert.equal(invocations,variant==='formal-expiry'?1:2,JSON.stringify(result));
+    assert.equal(launches,2*invocations);
+    assert.equal(result.terminals.length,invocations);
+    assert(result.terminals.every(x=>x.type==='outcome'&&x.sealDisposition==='complete'),JSON.stringify(result));
+    if(variant==='formal-expiry') assert.equal(result.stopReason,'expired');
+    assert.equal(c.verificationSnapshot().commitmentHead,result.head);
+    assert.equal(c.verificationSnapshot().formalBindings.size,invocations);
+    if(['formal-retain','formal-replace','formal-adverse'].includes(variant)){
+      const assigned=manifest.pairs[0].original;
+      const sourceSha256s=[3,6].map(n=>digest(readFileSync(join(candidate,'ledger',String(n).padStart(6,'0')+'.json'))));
+      const action=variant==='formal-retain'?'retain':'replace';
+      const invalidTrialId=assigned.arms[1].trialId;
+      const review={schema:'operational-review/v1',type:'pair_decision',subject:assigned.attemptId,authorizedBy:'fixture',
+        reason:'recorded technical review',decision:action,sourceSha256s,
+        ...(action==='replace'?{invalidTrialId,technicalReason:'synthetic',observedValidity:'invalid',observedIssues:['synthetic']}:{})};
+      const reviewBytes=canonical(review),reviewSha256=digest(reviewBytes);
+      publishOnce(candidate,'review-'+reviewSha256+'.json',reviewBytes);
+      const decision={schema:'formal-decision/v1',collection,candidate,commitmentRoot,approvalId,manifestSha256,environmentSha256,
+        expectedHead:result.head,revision,sourceSha256:digest(canonical(source)),operator:'fixture',subject:review.subject,action,reviewSha256,settlement};
+      const nextApproval=canonical({...JSON.parse(approval),expectedHead:result.head});
+      const nextPath=join(base,collection+'-decision.json');writeFileSync(nextPath,nextApproval);
+      const decisionInput={...readOnly,approvalPath:nextPath,approvalSha256:digest(nextApproval),syntheticFormal};
+      const select=async data=>{
+        const bytes=canonical(data), formalSha256=digest(bytes),name='formal-authority-'+formalSha256+'.json';
+        publishOnce(evroot,name,bytes);
+        return openApprovedCollection({...decisionInput,formalPath:join(evroot,name),formalSha256});
+      };
+      await assert.rejects(select({...decision,expectedHead:hash}),/verified collection scope/);
+      const wrong=await select({...decision,reviewSha256:hash});
+      await assert.rejects(wrong.publishFormalDecision(),/ENOENT/);
+      const reviewed=await select(decision);
+      await assert.rejects(reviewed.runNext(),/locked/);
+      await assert.rejects(reviewed.runFormalBatch(),/batch authority/);
+      if(variant==='formal-adverse')await assert.rejects(reviewed.publishFormalDecision(),/subject or review digest differs|not eligible/);
+      else {
+        const result=await reviewed.publishFormalDecision();
+        assert.equal(result.decision.decision,action);
+        assert.equal(reviewed.verificationSnapshot().commitmentHead,result.head);
+        const next=reviewed.inspect().trial;
+        if(action==='replace'){
+          assert.equal(next.round,2);
+          assert.equal(next.arm,assigned.arms[0].arm);
+          assert.notEqual(next.trialId,assigned.arms[0].trialId);
+        }else assert.equal(next.pairId,manifest.pairs[1].pairId);
+      }
+      assert.equal(invocations,2);
+    }
+    for(const n of readdirSync(join(root,'experiments/results'))) rmSync(join(root,'experiments/results',n),{recursive:true});
+    console.log(JSON.stringify({variant,invocations,launches,head:result.head}));
+    continue;
+  }
   if(chain){
     const approvalBytes=readFileSync(join(commitmentRoot,collection,'approval.json'));
     let head=expectedHead, prior;
@@ -1317,7 +1415,7 @@ for (const variant of cases) {
   assert.ifError(child.error);
   assert.equal(child.status, 0, child.stdout + child.stderr);
   const rows = child.stdout.trim().split('\n').map(JSON.parse);
-  assert.equal(rows.length, 31);
+  assert.equal(rows.length, 36);
   for (const row of rows) t.diagnostic(JSON.stringify(row));
 });
 

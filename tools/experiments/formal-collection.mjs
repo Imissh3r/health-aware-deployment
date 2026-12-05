@@ -2,8 +2,10 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, realpathSync
+  readdirSync, realpathSync, unlinkSync
 } from 'node:fs';
+import { checkBatchWindow, checkNextFormalArm, checkSettlementFreshness, checkSettlementRecord, hostBoot, exactFields } from './formal-authorization.mjs';
+import { noOperationalHolder, verifyFormalRoots, verifyFormalSettlement } from './formal-settlement.mjs';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -205,7 +207,8 @@ function transition(state, event, manifest, evidenceRoot) {
       requireCondition(state.block?.start && !state.block.dispatch && !state.block.error &&
         event.trialId === state.block.start.trial.trialId &&
         event.startedAt === state.block.start.sequence && matches(hexDigest, event.admissionId) &&
-        event.qualificationGrantSha256 === state.block.start.qualificationGrantSha256,
+        event.qualificationGrantSha256 === state.block.start.qualificationGrantSha256 &&
+        event.formalDispatchSha256 === state.block.start.formalDispatchSha256,
       'Conflicting dispatch intent');
       state.block.dispatch = event;
       break;
@@ -223,6 +226,8 @@ function transition(state, event, manifest, evidenceRoot) {
         event.evidencePath === join(evidenceRoot, trial.trialId), 'Conflicting arm start or preflight record');
       requireCondition(event.qualificationGrantSha256 === undefined ||
         (event.mode === 'qualification' && matches(hexDigest, event.qualificationGrantSha256)), 'Invalid qualification grant binding');
+      requireCondition(event.formalDispatchSha256 === undefined ||
+        (event.mode === 'formal' && matches(hexDigest, event.formalDispatchSha256)), 'Invalid formal dispatch binding');
       if (event.type === 'start') {
         requireCondition(Number.isSafeInteger(event.pid) && event.pid > 0 && present(event.host), 'Invalid start owner');
         state.block = { status: 'interrupted_or_unresolved', trial, start: event,
@@ -327,7 +332,7 @@ const runnerInvocations = new WeakMap();
 // coordinator can insert a live entry, and that entry can be consumed once.
 export function consumeQualificationRunnerInvocation(input, scenario) {
   const bound = runnerInvocations.get(input.invocationAuthority);
-  requireCondition(bound?.mode === 'qualification' && matches(hexDigest, bound.grantSha256) &&
+  requireCondition(['qualification', 'formal'].includes(bound?.mode) && matches(hexDigest, bound.grantSha256) &&
     matches(hexDigest, bound.dispatch.intentId) && bound.dispatch.trialId === bound.trialId &&
     bound.scenario === scenario &&
     bound.arm === input.arm && bound.trialId === input.trialId &&
@@ -381,10 +386,76 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
   const verifiedMode = mode === 'formal' || mode === 'qualification';
   requireCondition(!authority || (authority.root === root && authority.mode === mode && !verifiedLedger &&
     authority.manifestSha256 === digest(approvedManifest)), 'Invalid verified execution context');
+  let verifiedHead = authority?.expectedHead;
+  let batchArm;
+  let formalDecision;
+  const syntheticFormal = authority?.formal?.synthetic;
+  const formalNow = syntheticFormal?.now ?? process.hrtime.bigint;
+  const formalBoot = syntheticFormal?.bootIdentity ?? hostBoot;
+  const formalBatch = authority?.formal?.record.schema === 'formal-batch/v1' ? authority.formal.record : undefined;
+  const authorizedDecision = authority?.formal?.record.schema === 'formal-decision/v1' ? authority.formal.record : undefined;
+  function readFormalEvidence(kind, sha256) {
+    requireCondition(matches(hexDigest, sha256), 'Formal evidence digest required');
+    const bytes = readVerified(authority.observerRecordRoot, kind + '-' + sha256 + '.json');
+    requireCondition(digest(bytes) === sha256, 'Formal evidence bytes differ');
+    return parseRecord(bytes);
+  }
+
+  function verifyFormalSettlementLink(link, record, subject, predecessor) {
+    const retained = readFormalEvidence('formal-settlement', link);
+    requireCondition(exactFields(retained, 'observed started completed'), 'Invalid retained formal settlement');
+    checkSettlementRecord(retained.observed, { authorization: record, trialId: subject, expectedHead: predecessor,
+      started: BigInt(retained.started), completed: BigInt(retained.completed), boot: retained.observed.boot });
+    return retained;
+  }
+
+  function verifyFormalDispatch(event, snapshot, chain) {
+    const sha256 = event.formalDispatchSha256;
+    const grant = readFormalEvidence('formal-dispatch', sha256);
+    const batch = readFormalEvidence('formal-authority', grant.batchSha256);
+    const admitted = chain.find(item => item.record.kind === (event.type === 'start' ? 'admission' : 'blocked') &&
+      item.record.associated === digest(snapshot.bytes[event.sequence - 1]));
+    requireCondition(exactFields(grant, 'schema batchSha256 approvalId expectedHead trial settlementSha256 session pre') &&
+      grant.schema === 'formal-dispatch/v1' && grant.approvalId === authority.approvalId &&
+      grant.expectedHead === admitted?.record.predecessor && isDeepStrictEqual(JSON.parse(JSON.stringify(grant.trial)), event.trial) &&
+      batch.schema === 'formal-batch/v1' && batch.approvalId === authority.approvalId &&
+      batch.collection === authority.collection && batch.candidate === authority.logicalRoot &&
+      batch.commitmentRoot === authority.commitmentRoot && batch.environmentSha256 === authority.environmentSha256 &&
+      batch.manifestSha256 === authority.manifestSha256 && batch.scheduleId === manifest.scheduleId &&
+      batch.revision === manifest.gitRevision && batch.sourceSha256 === authority.sourceSha256 && batch.scenario === event.trial.scenario &&
+      grant.pre.environmentSha256 === authority.environmentSha256 && grant.pre.session === grant.session &&
+      grant.pre.trialId === event.trial.trialId && grant.pre.driverRunId === event.trial.driverRunId &&
+      grant.pre.observerDigest === authority.source['tools/experiments/database-observer-adapter.mjs'] &&
+      authority.productionObserver &&
+      ['epoch','environmentSha256','observerDigest','placement','runtime','executionUser','expected'].every(key =>
+        canonical(grant.pre[key]).equals(canonical(batch.observer[key])) &&
+        canonical(grant.pre[key]).equals(canonical(authority.productionObserver[key]))) &&
+      canonical(batch.assignments).equals(canonical(manifest.pairs.filter(p=>p.scenario===batch.scenario)
+        .flatMap(p=>p.original.arms.map(t=>t.trialId)))) &&
+      chain.some(item => item.id === batch.expectedHead && item.record.count < event.sequence),
+    'Formal dispatch evidence differs from the authenticated scope');
+    const previous = snapshot.events.slice(0,event.sequence-1).filter(x=>x.type==='start').map(x=>x.trial.trialId);
+    checkNextFormalArm(batch, previous, event.trial, BigInt(grant.pre.issued), grant.pre.runtime.bootId);
+    const settlement=verifyFormalSettlementLink(grant.settlementSha256,batch,event.trial.trialId,grant.expectedHead);
+    checkSettlementFreshness(settlement,BigInt(grant.pre.issued));
+    requireCondition(settlement.observed.boot===batch.boot, 'Formal settlement boot differs');
+    const intent=snapshot.events.find(x=>x.type==='dispatch_intent'&&x.startedAt===event.sequence);
+    if(intent){
+      const terminal=snapshot.events.find(x=>x.trialId===event.trial.trialId&&['outcome','interrupted'].includes(x.type));
+      if(terminal?.dispatchGate){
+        const gate=terminal.dispatchGate;
+        checkBatchWindow(batch,BigInt(gate.sample.at),gate.sample.boot);
+        checkSettlementFreshness(settlement,BigInt(gate.sample.at));
+      }
+    }
+    return grant;
+  }
+
   function checkAuthority(snapshot) {
     if (!authority) return;
-    const retained = authority.store.resolveHead(snapshot.bytes, fixtureProvenance?.expectedHead() ?? authority.expectedHead);
+    const retained = authority.store.resolveHead(snapshot.bytes, fixtureProvenance?.expectedHead() ?? verifiedHead);
     requireCondition(!retained.unacknowledged, 'Unacknowledged production ledger prefix');
+    const formalBindings = new Map();
     if (authority.exerciseMode || verifiedMode) {
       const attempts = new Set();
       const challenges = new Set();
@@ -403,8 +474,28 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           'Committed qualification grant association differs');
           approvedObserver = grant.pre.observerDigest;
         }
+        if (authority.formalExecution && ['start','preflight_blocked'].includes(event.type)) {
+          const grant = verifyFormalDispatch(event,snapshot,retained.chain);
+          approvedObserver = grant.pre.observerDigest;
+          if(event.type==='start')formalBindings.set(event.trial.trialId,{pre:grant.pre,dispatchSha256:event.formalDispatchSha256});
+        }
         if (['pair_decision', 'reconcile'].includes(event.type)) {
           requireCondition(event.reviewSha256 === reviewDigest(event, snapshot), 'Committed review evidence differs');
+          if(authority.formalExecution){
+            const decision=readFormalEvidence('formal-authority',event.formalDecisionSha256);
+            const committed=retained.chain.find(item=>item.record.kind==='decision' &&
+              item.record.associated===digest(snapshot.bytes[event.sequence-1]));
+            requireCondition(decision.schema==='formal-decision/v1' && decision.approvalId===authority.approvalId &&
+              decision.collection===authority.collection && decision.candidate===authority.logicalRoot &&
+              decision.commitmentRoot===authority.commitmentRoot && decision.environmentSha256===authority.environmentSha256 &&
+              decision.manifestSha256===authority.manifestSha256 && decision.sourceSha256===authority.sourceSha256 &&
+              decision.revision===manifest.gitRevision && decision.expectedHead===committed?.record.predecessor &&
+              decision.subject===(event.trialId??event.attemptId) && decision.reviewSha256===event.reviewSha256 &&
+              decision.operator===event.authorizedBy && decision.action===(event.decision??'reconcile') &&
+              (event.type!=='reconcile'||decision.aborted===(event.aborted===true)),
+            'Formal decision authority differs from committed review');
+            verifyFormalSettlementLink(event.settlementSha256,decision,decision.subject,decision.expectedHead);
+          }
         } else if (event.type === 'preflight_blocked') {
           validateBlockedObservation(event, event.trial, approvedObserver);
           const { attemptId, challenge } = event.blockedObservation;
@@ -421,6 +512,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       const trial = snapshot.state.round?.arms[snapshot.state.results.length];
       requireCondition(trial?.trialId === next.trial.trialId, 'Unexpected pending assignment');
     }
+    return formalBindings;
   }
   const evidenceRoot = join(authority?.logicalRoot ?? verifiedLedger?.logicalRoot ?? root, collectionEvidenceDirectory(mode));
   const load = () => {
@@ -500,6 +592,23 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
   }
 
   function appendDecision(snapshot, event) {
+    if (formalDecision) {
+      checkAuthority(snapshot);
+      if (!syntheticFormal) noOperationalHolder(repo.replace(/\/$/, ''));
+      checkSettlementFreshness(formalDecision.settlement, formalNow());
+      requireCondition((event.trialId ?? event.attemptId) === authorizedDecision.subject &&
+        event.evidenceRef === 'review-' + authorizedDecision.reviewSha256 + '.json',
+      'Decision subject or review digest differs');
+      const retained = authority.store.resolveHead(snapshot.bytes, verifiedHead);
+      requireCondition(retained.head.record.kind !== 'admission' && retained.head.record.kind !== 'closure',
+        'Decision requires a retained interruption, outcome or eligible blocked head');
+      const reviewSha256 = reviewDigest(event, snapshot);
+      const decision = append(snapshot, { ...event, reviewSha256, formalDecisionSha256: authority.formal.sha256,
+        settlementSha256: formalDecision.settlement.sha256 });
+      verifiedHead = retainTransition(authority.store, rawLedger(), verifiedHead, 'decision',
+        { producer: authorizedDecision.operator, time: now() }).id;
+      return { decision, head: verifiedHead };
+    }
     const scope = fixtureProvenance;
     requireCondition(scope || !snapshot.events.some(record => record.observationId || record.observationAttempt),
       'Committed fixture requires its retained provenance context');
@@ -513,13 +622,54 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
     return decision;
   }
 
-  return {
+  async function freshSettlement(record, subject) {
+    const { verifiedObserverTransport } = await import('./database-observer-qualification.mjs');
+    const started = formalNow(), boot = formalBoot(), expectedHead = verifiedHead;
+    const scope = { authorization: record, repository: repo.replace(/\/$/, ''), expectedHead, subject };
+    let observed;
+    if (syntheticFormal) {
+      verifyFormalRoots(authority.formal.profile, { ...record, repository: scope.repository });
+      observed = await syntheticFormal.settle(scope);
+    } else {
+      const transport = await verifiedObserverTransport(executionContext);
+      observed = await verifyFormalSettlement(authority.formal.profile, { ...scope, command: transport.command });
+    }
+    const completed = formalNow();
+    checkSettlementRecord(observed, { authorization: record, trialId: subject, expectedHead, started, completed, boot });
+    requireCondition(verifiedHead === expectedHead && formalBoot() === boot, 'Formal settlement checkpoint changed');
+    const bytes = canonical({ observed, started: started.toString(), completed: completed.toString() });
+    const id = digest(bytes);
+    publishOnce(authority.observerRecordRoot, 'formal-settlement-' + id + '.json', bytes);
+    return { sha256: id, started: started.toString(), completed: completed.toString() };
+  }
+
+  function observationPhase(grant, trial) {
+    const at = formalNow();
+    return { ...formalBatch.observer, schema: 'production-database-observation/v1',
+      trialId: trial.trialId, driverRunId: trial.driverRunId, session: grant.session,
+      attemptId: randomUUID(), challenge: randomUUID(), issued: at.toString(), expires: (at + 60_000_000_000n).toString() };
+  }
+
+  async function formalOperation(callback) {
+    const path = join(authority.observerRecordRoot, 'formal-operation.json');
+    publishOnce(authority.observerRecordRoot, 'formal-operation.json', canonical({
+      authoritySha256: authority.formal.sha256, boot: formalBoot(), pid: process.pid, head: verifiedHead }));
+    try { return await callback(); }
+    finally {
+      // Only this process can reach this release. A killed process leaves its
+      // durable claim in place for separately authorized disposition.
+      unlinkSync(path);
+      sync(authority.observerRecordRoot);
+    }
+  }
+
+  const api = {
     verificationSnapshot(expectedClosure) {
       requireCondition(authority?.contractSha256 && !authority.substitute,
         'Authenticated read-only replay and approved contract are required');
       const snapshot = load();
-      checkAuthority(snapshot);
-      const head = authority.store.resolveHead(snapshot.bytes, authority.expectedHead,
+      const formalBindings = checkAuthority(snapshot);
+      const head = authority.store.resolveHead(snapshot.bytes, verifiedHead,
         { final: expectedClosure !== undefined, expectedClosure }).head;
       const final = expectedClosure !== undefined;
       requireCondition(!final || snapshot.state.closed, 'Expected closure lacks semantic coverage');
@@ -527,7 +677,8 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
         events: snapshot.events, mode, exerciseMode: authority.exerciseMode ?? null,
         contractSha256: authority.contractSha256, sourceRevision: authority.sourceRevision,
         observerDigest: authority.observerDigest, environmentSha256: authority.environmentSha256,
-        commitmentHead: head.id, final, coverage: final ? snapshot.events.at(-1) : null };
+        commitmentHead: head.id, final, coverage: final ? snapshot.events.at(-1) : null,
+        ...(authority.formalExecution && { formalBindings, observerRecordRoot: authority.observerRecordRoot, observerSource: authority.source }) };
     },
     inspect() {
       const snapshot = load();
@@ -543,13 +694,76 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       return { mode, manifestHash, ...status, events, ...(authority?.exerciseMode && { exerciseMode: authority.exerciseMode }) };
     },
 
+    async runFormalBatch() {
+      requireCondition(formalBatch, 'Explicit formal batch authority required');
+      return formalOperation(async () => {
+        const terminals = [];
+        let stopReason = 'scope_complete';
+        while (true) {
+          const snapshot = load();
+          checkAuthority(snapshot);
+          const next = inspectState(snapshot.state);
+          if (next.status !== 'planned') { stopReason = next.status; break; }
+          const originalStarts = snapshot.events.filter(x => x.type === 'start').map(x => x.trial.trialId);
+          const completed = originalStarts.filter(id => formalBatch.assignments.includes(id)).length;
+          if (completed >= formalBatch.maxStarts || !formalBatch.assignments.includes(next.trial.trialId)) break;
+          const at = formalNow();
+          if (at >= BigInt(formalBatch.expires)) { stopReason = 'expired'; break; }
+          checkNextFormalArm(formalBatch, originalStarts, next.trial, at, formalBoot());
+          // Reserve the remaining measured workload time for both arms when
+          // opening a pair; expiry itself never interrupts an admitted arm.
+          if (next.trial.position === 1 && BigInt(formalBatch.expires) - at < 240_000_000_000n) {
+            stopReason = 'pair_boundary_before_expiry'; break;
+          }
+          const settlement = await freshSettlement(formalBatch, next.trial.trialId);
+          const grant = { schema: 'formal-dispatch/v1', batchSha256: authority.formal.sha256,
+            approvalId: authority.approvalId, expectedHead: verifiedHead, trial: next.trial,
+            settlementSha256: settlement.sha256, session: randomUUID() };
+          grant.pre = observationPhase(grant, next.trial);
+          const bytes = canonical(grant), sha256 = digest(bytes);
+          publishOnce(authority.observerRecordRoot, 'formal-dispatch-' + sha256 + '.json', bytes);
+          batchArm = { grant, sha256, settlement };
+          let result;
+          try { result = await api.runNext(); } finally { batchArm = undefined; }
+          terminals.push(result);
+          if (result.type !== 'outcome' || result.sealDisposition !== 'complete' ||
+            !safeOutcome(result.outcome) || result.outcome.validity.status !== 'valid') {
+            stopReason = 'review_required'; break;
+          }
+        }
+        return { mode: 'formal', head: verifiedHead, stopReason, terminals };
+      });
+    },
+
+    async publishFormalDecision() {
+      requireCondition(authorizedDecision, 'Explicit formal decision authority required');
+      return formalOperation(async () => {
+        const snapshot = load();
+        checkAuthority(snapshot);
+        const proof = parseRecord(readVerified(root, 'review-' + authorizedDecision.reviewSha256 + '.json'));
+        requireCondition(proof.subject === authorizedDecision.subject && proof.authorizedBy === authorizedDecision.operator &&
+          (authorizedDecision.action === 'reconcile' ? proof.type === 'reconcile' :
+            proof.type === 'pair_decision' && proof.decision === authorizedDecision.action),
+        'Reviewed decision does not match the authorized action and subject');
+        const settlement = await freshSettlement(authorizedDecision, proof.subject);
+        formalDecision = { settlement };
+        try {
+          const input = { ...proof, evidenceRef: 'review-' + authorizedDecision.reviewSha256 + '.json',
+            resetVerified: true, operationsSettled: true, aborted: authorizedDecision.aborted };
+          if (proof.type === 'reconcile') return api.reconcile(input);
+          return api.decidePair({ ...input, matchingInvalid: proof.decision === 'replace',
+            adjudicatedValidity: proof.decision === 'replace' ? 'invalid' : undefined });
+        } finally { formalDecision = undefined; }
+      });
+    },
+
     async runNext() {
       requireCondition(!verifiedLedger, 'Verified ledger snapshot is read-only');
       const qualification = authority?.qualification;
       if (verifiedMode) {
         requireCondition(authority, 'Formal execution requires verified provenance admission');
         checkAuthority(load());
-        if (mode !== 'qualification' || !qualification) {
+        if (!(mode === 'qualification' && qualification) && !(mode === 'formal' && batchArm)) {
           throw new Error('Production dispatch is locked pending separate operational authorization');
         }
       }
@@ -564,14 +778,15 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       let stage = 'environment';
       const completedChecks = [];
       if (verifiedMode) {
-        requireCondition(mode === 'qualification' && qualification &&
-          qualification.trialId === trial.trialId && qualification.driverRunId === trial.driverRunId,
+        requireCondition((mode === 'qualification' && qualification &&
+          qualification.trialId === trial.trialId && qualification.driverRunId === trial.driverRunId) ||
+          (mode === 'formal' && batchArm && isDeepStrictEqual(batchArm.grant.trial, trial)),
         'Qualification grant differs from the next assignment');
-        productionBinding = qualification.pre;
+        productionBinding = batchArm?.grant.pre ?? qualification.pre;
         const { createProductionObservation, productionObservationClaim, productionSample } = await import('./production-database-observation.mjs');
         const { verifiedObserverTransport } = await import('./database-observer-qualification.mjs');
         const { observeRehearsalEnvironment } = await import('./rehearsal-environment.mjs');
-        const synthetic = authority.syntheticQualification;
+        const synthetic = syntheticFormal ?? authority.syntheticQualification;
         const transport = synthetic ?? await verifiedObserverTransport(executionContext);
         const observations = authority.observerRecordRoot;
         const monotonic = synthetic?.now ?? process.hrtime.bigint;
@@ -584,7 +799,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           'Verified environment differs from the manifest');
           return observed;
         });
-        let retainedHead = authority.expectedHead;
+        let retainedHead = verifiedHead;
         let transcript;
         let preAdmissionSample;
         let continuityVerified = false;
@@ -608,8 +823,8 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           }
         });
         scope = {
-          producer: 'qualification', store: authority.store,
-          expectedHead: () => retainedHead, acceptHead: id => { retainedHead = id; },
+          producer: mode, store: authority.store,
+          expectedHead: () => retainedHead, acceptHead: id => { retainedHead = id; if (mode === 'formal') verifiedHead = id; },
           observe: observer(productionBinding, transport, true),
           preAdmissionSample: () => preAdmissionSample,
           finalSample: async observation => {
@@ -627,7 +842,12 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
             return productionSample(productionBinding, observation, bootIdentity(), monotonic);
           },
           postObserve: async (_before, signal) => {
-            const post = qualification.post;
+            const post = batchArm ? observationPhase(batchArm.grant, trial) : qualification.post;
+            if (batchArm) {
+              const bytes = canonical(post);
+              batchArm.postSha256 = digest(bytes);
+              publishOnce(observations, 'formal-post-' + batchArm.postSha256 + '.json', bytes);
+            }
             const postTransport = synthetic ?? await verifiedObserverTransport(executionContext, 'post');
             return observer(post, postTransport, false)(trial,
               { attemptId: post.attemptId, challenge: post.challenge, observerDigest: post.observerDigest }, signal);
@@ -645,22 +865,22 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           ...(authority && { observerDigest: authority.observerDigest }) };
       if (scope) {
         const approval = scope.store.loadApproval();
-        requireCondition(approval.mode === (verifiedMode ? 'qualification' : 'fixture') && approval.manifestSha256 ===
+        requireCondition(approval.mode === (verifiedMode ? mode : 'fixture') && approval.manifestSha256 ===
           digest(readVerified(root, 'manifest.json')), 'Scoped approval differs from the exact manifest');
         const retained = scope.store.resolveHead(rawLedger(), head);
         requireCondition(!retained.unacknowledged, 'Unacknowledged ledger prefix');
       }
-      const grantLink = authority?.qualificationGrantSha256 ?
+      const grantLink = batchArm ? { formalDispatchSha256: batchArm.sha256 } : authority?.qualificationGrantSha256 ?
         { qualificationGrantSha256: authority.qualificationGrantSha256 } : {};
       const evidencePath = join(evidenceRoot, trial.trialId);
       requireCondition(!exists(evidencePath), 'Trial evidence path already exists: ' + evidencePath);
-      const run = authority?.syntheticQualification ? authority.syntheticQualification.run :
+      const run = syntheticFormal ? syntheticFormal.run : authority?.syntheticQualification ? authority.syntheticQualification.run :
         (mode === 'fixture' ? fixtureRunners : runners)?.[trial.scenario];
       requireCondition(typeof run === 'function' && (verifiedMode || typeof verifyEnvironment === 'function'),
         'Execution requires a scenario runner and an explicit environment verifier');
       try {
         requireCondition(manifest.gitRevision && manifest.frozen, 'Frozen Git and environment metadata are required');
-        if (mode !== 'fixture' && !authority?.syntheticQualification) {
+        if (mode !== 'fixture' && !authority?.syntheticQualification && !syntheticFormal) {
           const git = async (...args) => {
             const result = await execute('git', ['-C', repo, ...args], { encoding: 'utf8' });
             return result.stdout.trim();
@@ -711,6 +931,12 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           { producer: scope.producer ?? 'fixture', time: now() }).id);
         return blocked;
       }
+      if (batchArm) {
+        const at = formalNow();
+        checkNextFormalArm(formalBatch, snapshot.events.filter(event => event.type === 'start').map(event => event.trial.trialId),
+          trial, at, formalBoot());
+        checkSettlementFreshness(batchArm.settlement, at);
+      }
       if (!exists(evidenceRoot)) {
         mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
         sync(root);
@@ -739,7 +965,14 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
         let invoked = false;
         const invoke = () => {
           if (verifiedMode) {
-            checkQualificationInvocation({ mode, authority, qualification, trial, intent: permittedIntent,
+            if (batchArm) {
+              if (!syntheticFormal) noOperationalHolder(repo.replace(/\/$/, ''));
+              checkBatchWindow(formalBatch, formalNow(), formalBoot());
+              checkSettlementFreshness(batchArm.settlement, formalNow());
+              requireCondition(!invoked && permittedIntent?.formalDispatchSha256 === batchArm.sha256 &&
+                permittedIntent.trialId === trial.trialId && permittedIntent.startedAt === start.sequence &&
+                permittedIntent.admissionId === head, 'Formal invocation authority differs from durable intent');
+            } else checkQualificationInvocation({ mode, authority, qualification, trial, intent: permittedIntent,
               start, head, invoked });
             const bytes = rawLedger();
             requireCondition(bytes.length === start.sequence + 1 &&
@@ -756,12 +989,12 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           const settings = Object.freeze({ project, proxyUrl, stableConfigSha256, environmentFingerprint });
           const input = { arm: trial.arm, trialId: trial.trialId, evidenceRoot,
             ...(scope && { accountEvidence: true, producerHandoff: accounting.handoff }), frozen: settings };
-          if (verifiedMode && !authority.syntheticQualification) {
-            requireCondition(authority.qualificationGrantSha256, 'Missing immutable runner grant');
+          if (verifiedMode && !authority.syntheticQualification && !syntheticFormal) {
+            requireCondition(batchArm || authority.qualificationGrantSha256, 'Missing immutable runner grant');
             const token = Object.freeze({});
             runnerInvocations.set(token, { mode, scenario: trial.scenario, arm: trial.arm, trialId: trial.trialId,
               driverRunId: trial.driverRunId, evidenceRoot, handoff: accounting.handoff, frozen: settings,
-              grantSha256: authority.qualificationGrantSha256, dispatch: gate });
+              grantSha256: batchArm?.sha256 ?? authority.qualificationGrantSha256, dispatch: gate });
             input.invocationAuthority = token;
             // The real runner consumes its token synchronously, before it can create producers.
             try { return run(input); } finally { runnerInvocations.delete(token); }
@@ -829,9 +1062,9 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
           requireCondition(!verifiedMode || accountable, 'Missing accountable qualification producer evidence');
           const stagedLinks = join(root, 'controller-evidence');
           const index = accountable ? sealRunnerEvidence({ result, root, prefix, trial,
-            linked: verifiedMode && !authority.syntheticQualification ? join(repo, 'deployments') :
+            linked: verifiedMode && !authority.syntheticQualification && !syntheticFormal ? join(repo, 'deployments') :
               exists(stagedLinks) ? stagedLinks : undefined,
-            settledControllerSource: Boolean(verifiedMode && authority.qualificationGrantSha256),
+            settledControllerSource: Boolean(verifiedMode && (batchArm || authority.qualificationGrantSha256)),
             postArm: runnerEvidenceQuiescent(result)
               ? await postArmEvidence(scope.postObserve, observation, { fixture: mode === 'fixture', dispatchAt: gate.sample.at }) : undefined }) : fixtureArtifactIndex(root, prefix, trial);
           artifactIndexId = indexIdentity(index);
@@ -855,7 +1088,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       }
       const terminal = append(load(), { type: 'outcome', trialId: trial.trialId, startedAt: start.sequence,
         outcomeRef: join(evidencePath, 'summary.json'), outcome, ...(scope && { artifactIndexId, dispatchGate: gate }),
-        ...(sealDisposition && { sealDisposition }) });
+        ...(sealDisposition && { sealDisposition }), ...(batchArm?.postSha256 && { formalPostSha256: batchArm.postSha256 }) });
       if (scope) scope.acceptHead(retainTransition(scope.store, rawLedger(), head, 'terminal',
         { producer: scope.producer ?? 'fixture', time: now() }).id);
       return terminal;
@@ -877,7 +1110,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
 
     reconcile({ authorizedBy, reason, evidenceRef, resetVerified, operationsSettled, aborted }) {
       requireCondition(!verifiedLedger, 'Verified ledger snapshot is read-only');
-      requireCondition(!verifiedMode, 'Formal decisions require verified provenance commitments');
+      requireCondition(!verifiedMode || formalDecision, 'Formal decisions require verified provenance commitments');
       requireCondition(mode !== 'rehearsal' || expectedMode === 'rehearsal', 'Explicit rehearsal execution mode is required');
       const snapshot = load();
       const block = snapshot.state.block;
@@ -917,7 +1150,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
     decidePair({ decision, authorizedBy, reason, evidenceRef, invalidTrialId,
       technicalReason, matchingInvalid, adjudicatedValidity }) {
       requireCondition(!verifiedLedger, 'Verified ledger snapshot is read-only');
-      requireCondition(!verifiedMode, 'Formal decisions require verified provenance commitments');
+      requireCondition(!verifiedMode || formalDecision, 'Formal decisions require verified provenance commitments');
       const snapshot = load();
       const { round } = snapshot.state;
       const event = { type: 'pair_decision', decision, attemptId: round?.attemptId, authorizedBy, reason, evidenceRef };
@@ -926,6 +1159,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
       return appendDecision(snapshot, event);
     }
   };
+  return api;
 }
 
 export function inspectCollectionCommand(command, input) {
