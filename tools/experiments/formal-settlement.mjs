@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, readlinkSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, readlinkSync, openSync, closeSync, fstatSync, constants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { identity, digest, insist, isDigest, readVerified } from './provenance-records.mjs';
 import { observeRehearsalEnvironment } from './rehearsal-environment.mjs';
@@ -29,10 +29,45 @@ export function matchesHistoricalFixtureLink(root, entry, isLink, linkText, expe
     linkText === 'original' && exactFields(expected, 'symlink') && expected.symlink === 'original';
 }
 
+const historicalHardLinks = ['unsafe/original', 'unsafe/hard-alias'];
+const historicalHardLinkDigest = 'f76710213dd93587e5817101c85142ce16c20273586e1661397b134bf292327d';
+
+export function matchesHistoricalFixtureFile(root, entry, stat, expected) {
+  return root === historicalFixtureRoot && historicalHardLinks.includes(entry) &&
+    stat.isFile() && stat.dev === 2096n && stat.ino === 426589n && stat.nlink === 2n &&
+    expected === historicalHardLinkDigest;
+}
+
+function verifyHistoricalHardLinks(root, inventory) {
+  exactDirectory(join(root, 'unsafe'));
+  const paths = historicalHardLinks.map(entry => join(root, entry));
+  const before = paths.map(path => lstatSync(path, { bigint: true }));
+  insist(before.every((stat, index) => matchesHistoricalFixtureFile(root, historicalHardLinks[index],
+    stat, inventory[historicalHardLinks[index]])), 'Approved historical hard links differ');
+  const same = (a, b) => ['dev', 'ino', 'mode', 'nlink', 'size', 'mtimeNs', 'ctimeNs']
+    .every(key => a[key] === b[key]);
+  const fd = openSync(paths[0], constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    insist(before.every(stat => same(stat, fstatSync(fd, { bigint: true }))),
+      'Historical hard-link identity changed before read');
+    const bytes = readFileSync(fd);
+    exactDirectory(join(root, 'unsafe'));
+    insist(digest(bytes) === historicalHardLinkDigest && same(before[0], fstatSync(fd, { bigint: true })) &&
+      paths.every((path, index) => same(before[index], lstatSync(path, { bigint: true }))),
+    'Historical hard-link content or identity changed during read');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function verifyHistoricalInventory(inventory, path, prefix = '') {
   for (const item of readdirSync(join(path, prefix), { withFileTypes: true })) {
     const relative = prefix ? prefix + '/' + item.name : item.name;
-    if (path === historicalFixtureRoot && relative === historicalLinkEntry) {
+    if (path === historicalFixtureRoot && historicalHardLinks.includes(relative)) {
+      insist(matchesHistoricalFixtureFile(path, relative, lstatSync(join(path, relative), { bigint: true }),
+        inventory[relative]), 'Approved historical hard-link entry differs');
+      delete inventory[relative];
+    } else if (path === historicalFixtureRoot && relative === historicalLinkEntry) {
       const link = join(path, relative);
       exactDirectory(dirname(link));
       const isLink = lstatSync(link).isSymbolicLink();
@@ -54,19 +89,30 @@ function verifyHistoricalInventory(inventory, path, prefix = '') {
 function rejectActiveLinks(path) {
   for (const entry of readdirSync(path, { withFileTypes: true })) {
     insist(!entry.isSymbolicLink(), 'Symbolic link in active formal evidence');
-    if (entry.isDirectory()) rejectActiveLinks(join(path, entry.name));
+    const child = join(path, entry.name);
+    if (entry.isDirectory()) rejectActiveLinks(child);
+    if (entry.isFile()) insist(lstatSync(child).nlink === 1, 'Aliased file in active formal evidence');
   }
 }
 
-export function verifyFormalRoots(profile, { repository, candidate, commitmentRoot, collection }) {
+function verifyProfile(profile, { repository, candidate, commitmentRoot, collection }, pendingRegistration) {
   insist(exactFields(profile, 'schema roots active historical records absent observerRoots') && profile.schema === 'formal-settlement-profile/v1' &&
     Array.isArray(profile.roots) && profile.historical && profile.records && Array.isArray(profile.absent) && Array.isArray(profile.observerRoots),
   'Unapproved formal settlement profile');
   const registered = verifyRegistrations(profile.roots);
-  insist(exactFields(profile.active, 'candidate commitmentRoot backup reports') && profile.active.candidate===candidate &&
-    profile.active.commitmentRoot===commitmentRoot && new Set(Object.values(profile.active)).size===4 &&
-    Object.values(profile.active).every(path=>registered.has(path)), 'Unregistered formal collection or commitment root');
-  for (const path of Object.values(profile.active)) rejectActiveLinks(path);
+  insist(exactFields(profile.active, 'candidate commitmentRoot backup reports') && profile.active.candidate === candidate &&
+    profile.active.commitmentRoot === commitmentRoot && new Set(Object.values(profile.active)).size === 4,
+  'Unregistered formal collection or commitment root');
+  for (const path of Object.values(profile.active)) {
+    if (pendingRegistration) {
+      insist(isAbsolute(path) && !registered.has(path) && !lstatSync(path, { throwIfNoEntry: false }),
+        'Formal root already present before registration');
+      exactDirectory(dirname(path));
+    } else {
+      insist(registered.has(path), 'Unregistered formal collection or commitment root');
+      rejectActiveLinks(path);
+    }
+  }
   for(const p of profile.absent) {
     insist(isAbsolute(p) && realpathSync(dirname(p))===dirname(p) &&
       !registered.has(p) && !lstatSync(p,{throwIfNoEntry:false}), 'Historical absent path changed');
@@ -86,16 +132,26 @@ export function verifyFormalRoots(profile, { repository, candidate, commitmentRo
     insist(registered.has(path) && path !== candidate && path !== commitmentRoot && expected &&
       typeof expected === 'object' && !Array.isArray(expected), 'Historical inventory scope differs');
     const pending = { ...expected };
+    if (path === historicalFixtureRoot) verifyHistoricalHardLinks(path, pending);
     verifyHistoricalInventory(pending, path);
     insist(Object.keys(pending).length === 0, 'Historical evidence missing');
   }
   const activeObserverRoot = join(commitmentRoot, collection);
   insist(profile.observerRoots.includes(activeObserverRoot), 'Missing active observer inventory');
   for (const path of profile.observerRoots) {
+    if (pendingRegistration && path === activeObserverRoot) continue;
     exactDirectory(path);
     insist(registered.has(path) || registered.has(dirname(path)), 'Unknown observer root');
     insist(!lstatSync(join(path, 'observer-pending.json'), { throwIfNoEntry: false }), 'Unresolved observer work');
   }
+}
+
+export function verifyFormalRoots(profile, scope) {
+  verifyProfile(profile, scope, false);
+}
+
+export function verifyHistoricalFormalRoots(profile, scope) {
+  verifyProfile(profile, scope, true);
 }
 
 export function noOperationalHolder(repository) {
