@@ -67,9 +67,10 @@ export function productionObservationClaim(root, binding) {
         throw new ObservationUnresolved('Observation claim could not be established exclusively', { cause });
       }
     },
-    release() {
+    release(progress = () => {}) {
       insist(owned && readVerified(root, pending, { durable: true }).equals(bytes), 'Observation claim changed');
       unlinkSync(join(root, pending));
+      progress('claim_unlinked_sync_pending');
       const fd = openSync(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
       try { fsyncSync(fd); } finally { closeSync(fd); }
       owned = false;
@@ -88,7 +89,7 @@ export function productionSample(binding, observation, boot, now) {
 // Injected dependencies are private to the holder of this function. Its output
 // carries no verified-bootstrap authority and cannot be submitted to runNext().
 export function createProductionObservation(binding, {
-  launch, runtime, retain, claim, release, finalContinuity, onEnvironment, metadata, bootIdentity, now, schedule, unschedule
+  launch, runtime, retain, claim, release, finalContinuity, onEnvironment, metadata, bootIdentity, now, schedule, unschedule, deadline, mark = () => {}
 }) {
   let consumed = false;
   return async (trial, challenge, signal) => {
@@ -101,17 +102,21 @@ export function createProductionObservation(binding, {
     insist(await bootIdentity() === approvedRuntime.bootId &&
       now() >= BigInt(binding.issued) && now() <= BigInt(binding.expires), 'Observer approval is stale or from another boot');
     const checkWindow = () => {
-      insist(!signal?.aborted, 'Observation phase is closed');
+      insist(!signal?.aborted && (deadline === undefined || now() < deadline), 'Observation phase is closed');
       const current = now();
       insist(current >= BigInt(binding.issued) && current <= BigInt(binding.expires),
         'Observer approval is stale or not yet valid');
     };
     checkWindow();
+    mark('claim');
     claim();
+    mark('database_observation');
     let transcript;
     const clients = new WeakSet();
-    const observe = createDatabaseObserver({ expected, executionUser, launch, runtime, now, schedule, unschedule,
-      retain: evidence => { transcript = structuredClone(evidence); retain(transcript); } });
+    const observe = createDatabaseObserver({ expected, executionUser, launch, now, schedule, unschedule,
+      runtime: limits => runtime(deadline !== undefined && deadline < limits.deadline
+        ? { ...limits, deadline } : limits),
+      retain: evidence => { transcript = structuredClone(evidence); mark('transcript_publication'); retain(transcript); mark('database_validation'); } });
     let environmentFacts;
     let result;
     try {
@@ -127,7 +132,7 @@ export function createProductionObservation(binding, {
         database: async limits => {
           onEnvironment?.();
           checkWindow();
-          const facts = await observe(limits);
+          const facts = await observe(signal ? { ...limits, signal: AbortSignal.any([limits.signal, signal]) } : limits);
           insist(transcript?.localCompletion === true && transcript.exitStatus === 0 && transcript.signaled === false &&
             transcript.remoteClientCompletion === true && transcript.gracefulInputClosed === true &&
             transcript.rollbackFrame === true && transcript.diagnostic === 'none' && !transcript.holdPhase &&
@@ -150,12 +155,19 @@ export function createProductionObservation(binding, {
       // record. The claim remains blocking even if writing the ledger fails.
       throw new ObservationUnresolved('Production observation held; retained claim requires reconciliation', { cause: error });
     }
+    mark('scope_and_epoch');
+    checkWindow();
     validateObservationScope(result, trial, challenge);
     verifyEnvironmentEpoch(result);
+    mark('final_runtime_continuity');
     await finalContinuity?.(result, transcript);
+    mark('freshness_and_abort');
     productionSample(binding, result, await bootIdentity(), now);
     checkWindow();
-    release();
+    mark('claim_release');
+    release(mark);
+    mark('claim_release_completed');
+    checkWindow();
     return result;
   };
 }

@@ -204,15 +204,17 @@ export async function verifiedObserverTransport(context, phase = 'pre') {
   };
   return {
     runtime: limits => { guard(); return createRuntime(approval)(limits); },
-    command: (file, args, { cwd, env }) => {
+    command: (file, args, { cwd, env, signal, deadline }) => {
       guard();
       check([repository, repository + '/'].includes(cwd) && ['git', 'docker', 'flock'].includes(file), 'Unapproved environment verifier command');
       const path = { git: scope.git, docker, flock: '/usr/bin/flock' }[file];
       const argv = file === 'docker' ? ['--context', 'default', ...args] : args;
       const childEnvironment = { ...environment, COMPOSE_FILE: env.COMPOSE_FILE,
         COMPOSE_PROJECT_NAME: env.COMPOSE_PROJECT_NAME, DEPLOYMENT_PROXY_URL: env.DEPLOYMENT_PROXY_URL };
+      const remaining = deadline === undefined ? 15_000 : Number((deadline - process.hrtime.bigint()) / 1_000_000n);
+      check(!signal?.aborted && remaining > 0, 'Environment verifier deadline elapsed');
       return new Promise((resolve, reject) => {
-        execFile(path, argv, { cwd, env: childEnvironment, timeout: 15_000,
+        execFile(path, argv, { cwd, env: childEnvironment, signal, timeout: Math.min(15_000, remaining),
           killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
           if (error || stderr) reject(new ObservationUnresolved('Environment verifier completion or diagnostics unconfirmed'));
           else resolve(stdout);

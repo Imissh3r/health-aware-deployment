@@ -471,30 +471,71 @@ export function sealPendingRunnerEvidence({ handoff, boundary, root, prefix, tri
 export async function postArmEvidence(observe, before, options) {
   if (!observe || !before) return undefined;
   const controller = new AbortController();
+  const now = options?.monotonic ?? process.hrtime.bigint;
+  const started = now();
+  const deadline = started + 5_000_000_000n;
+  let stage = 'observation';
+  let diagnostic;
+  let operationSettled = false;
   let timeout;
+  const mark = next => { stage = next; };
+  const finish = category => {
+    diagnostic ??= { stage, category, started: String(started), deadline: String(deadline),
+      detectedAt: String(now()), aborted: controller.signal.aborted, operationSettled };
+  };
+  const operation = Promise.resolve().then(() => observe(before, controller.signal, { deadline, mark }))
+    .finally(() => { operationSettled = true; });
   try {
     const after = await Promise.race([
-      Promise.resolve().then(() => observe(before, controller.signal)),
+      operation,
       new Promise(resolve => {
         timeout = setTimeout(() => {
           controller.abort();
+          finish('outer_timeout');
           resolve(undefined);
         }, 5000);
       })
     ]);
+    if (diagnostic) return undefined;
+    if (now() >= deadline) {
+      controller.abort();
+      finish('late_completion');
+      return undefined;
+    }
+    mark('post_result_validation');
     if (!after || !['trialId', 'driverRunId', 'boot', 'clock', 'session', 'epoch']
       .every(key => typeof before[key] === 'string' && before[key] === after[key]) ||
         (before.facts && (!after.facts || identity('approved-environment', before.facts) !==
           identity('approved-environment', after.facts))) ||
         !/^(0|[1-9][0-9]*)$/.test(after.earliest ?? '') || !/^(0|[1-9][0-9]*)$/.test(after.completed ?? '') ||
-        BigInt(after.earliest) < BigInt(options?.dispatchAt ?? before.completed) || BigInt(after.completed) < BigInt(after.earliest)) return undefined;
+        BigInt(after.earliest) < BigInt(options?.dispatchAt ?? before.completed) || BigInt(after.completed) < BigInt(after.earliest)) {
+      finish('invalid_observation');
+      return undefined;
+    }
     verifyEnvironmentEpoch(before, options);
     verifyEnvironmentEpoch(after, options);
+    if (now() >= deadline) {
+      controller.abort();
+      finish('late_validation');
+      return undefined;
+    }
     return after;
   } catch {
+    finish(controller.signal.aborted ? 'aborted' : 'stage_failed');
     return undefined;
   } finally {
     clearTimeout(timeout);
+    // A retention failure propagates, leaving the surrounding arm fail-closed.
+    if (diagnostic) {
+      options?.retainFailure?.(Object.freeze(diagnostic));
+      // A deadline return is not evidence that the losing operation stopped.
+      // The terminal stays partial even if the operation settles later.
+      if (!operationSettled && options?.retainLateSettlement) {
+        void operation.then(() => 'returned', () => 'rejected').then(result =>
+          options.retainLateSettlement({ stage, result, settledAt: String(now()), deadline: String(deadline),
+            aborted: controller.signal.aborted })).catch(() => { /* Initial unresolved diagnostic remains authoritative. */ });
+      }
+    }
   }
 }
 

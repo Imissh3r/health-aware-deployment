@@ -4,7 +4,7 @@ import {
   closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, realpathSync, unlinkSync
 } from 'node:fs';
-import { checkBatchWindow, checkNextFormalArm, checkSettlementFreshness, checkSettlementRecord, hostBoot, exactFields, formalSuccessor } from './formal-authorization.mjs';
+import { checkBatchWindow, checkNextFormalArm, checkSettlementFreshness, checkSettlementRecord, hostBoot, exactFields, formalSuccessor, formalSuccessor03, successorCollection } from './formal-authorization.mjs';
 import { noOperationalHolder, verifyFormalRoots, verifyFormalSettlement, verifyFormalSuccessor } from './formal-settlement.mjs';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -79,10 +79,13 @@ export function generateCollectionManifest({ seed, gitRevision = null, frozen = 
   requireCondition(['Draft v1.2', 'Controlled v1.3'].includes(protocolRevision), 'Unknown formal protocol revision');
   const provenance = { schemaVersion: 1, protocolRevision, algorithm, seed, gitRevision, frozen: environment };
   if (successor !== undefined) {
-    requireCondition(exactFields(successor, 'dispositionSha256') && matches(hexDigest, successor.dispositionSha256) &&
-      protocolRevision === 'Controlled v1.3' && seed === formalSuccessor.seed && gitRevision &&
-      gitRevision !== formalSuccessor.originalRevision && environment, 'Invalid exact formal successor scope');
-    provenance.successor = { dispositionSha256: successor.dispositionSha256 };
+    const next = successor.collection === formalSuccessor03.collection;
+    requireCondition(exactFields(successor, next ? 'collection dispositionSha256' : 'dispositionSha256') &&
+      matches(hexDigest, successor.dispositionSha256) && protocolRevision === 'Controlled v1.3' &&
+      seed === formalSuccessor.seed && gitRevision && gitRevision !== formalSuccessor.originalRevision &&
+      (!next || gitRevision !== formalSuccessor03.originalRevision) && environment, 'Invalid exact formal successor scope');
+    provenance.successor = next ? { collection: formalSuccessor03.collection, dispositionSha256: successor.dispositionSha256 }
+      : { dispositionSha256: successor.dispositionSha256 };
   }
   const scheduleId = 'wc-' + sha256(json(provenance));
   const pairs = Object.keys(runners).flatMap(scenario => {
@@ -104,7 +107,7 @@ export function generateCollectionManifest({ seed, gitRevision = null, frozen = 
     });
   });
   if (successor !== undefined) {
-    pairs.shift();
+    pairs.splice(0, successor.collection === formalSuccessor03.collection ? 8 : 1);
     for (const pair of pairs) {
       const originalPairId = formalSuccessor.originalScheduleId + pair.pairId.slice(scheduleId.length);
       pair.originalObligation = { pairId: originalPairId, arms: pair.original.arms.map(({ arm, trialId, driverRunId }) => ({
@@ -162,8 +165,8 @@ function publish(path, value) {
 
 export function initializeCollection(directory, manifest, { mode = 'formal' } = {}) {
   validateCollectionPlan(mode, manifest);
-  if (mode === 'formal' && (manifest.successor || basename(directory) === formalSuccessor.collection)) {
-    requireCondition(manifest.successor && resolve(directory) === join(repo, 'experiments/results', formalSuccessor.collection),
+  if (mode === 'formal' && (manifest.successor || [formalSuccessor.collection, formalSuccessor03.collection].includes(basename(directory)))) {
+    requireCondition(manifest.successor && resolve(directory) === join(repo, 'experiments/results', successorCollection(manifest.successor)),
       'Incorrect formal successor initialization root');
     verifyFormalSuccessor(manifest.successor, repo, basename(directory));
   }
@@ -846,16 +849,24 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
         let transcript;
         let preAdmissionSample;
         let continuityVerified = false;
-        const verifyContinuity = async (binding, observation, evidence, phaseTransport) => {
-          const current = await phaseTransport.runtime({ signal: AbortSignal.timeout(5000), deadline: monotonic() + 5_000_000_000n });
+        const verifyContinuity = async (binding, observation, evidence, phaseTransport, boundary) => {
+          const localDeadline = monotonic() + 5_000_000_000n;
+          const deadline = boundary && boundary.deadline < localDeadline ? boundary.deadline : localDeadline;
+          const localSignal = AbortSignal.timeout(5000);
+          const signal = boundary ? AbortSignal.any([localSignal, boundary.signal]) : localSignal;
+          requireCondition(!signal.aborted && monotonic() < deadline, 'Final runtime budget elapsed');
+          const current = await phaseTransport.runtime({ signal, deadline });
           requireCondition(isDeepStrictEqual(current, evidence?.runtime), 'Observer runtime continuity changed');
           return productionSample(binding, observation, bootIdentity(), monotonic);
         };
-        const observer = (binding, phaseTransport, pre) => createProductionObservation(binding, {
+        const observer = (binding, phaseTransport, pre, boundary) => createProductionObservation(binding, {
+          deadline: boundary?.deadline, mark: boundary?.mark,
           ...phaseTransport, now: monotonic, bootIdentity,
-          metadata: options => metadata(options, phaseTransport.command),
+          metadata: options => metadata(options, boundary && !synthetic ? (file, args, invocation) =>
+            phaseTransport.command(file, args, { ...invocation, signal: boundary.signal, deadline: boundary.deadline })
+            : phaseTransport.command),
           finalContinuity: async (observation, evidence) => {
-            const sample = await verifyContinuity(binding, observation, evidence, phaseTransport);
+            const sample = await verifyContinuity(binding, observation, evidence, phaseTransport, boundary);
             if (pre) preAdmissionSample = sample;
           },
           onEnvironment: pre ? () => { completedChecks.push('environment'); stage = 'observation'; } : undefined,
@@ -884,15 +895,23 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
             continuityVerified = false;
             return productionSample(productionBinding, observation, bootIdentity(), monotonic);
           },
-          postObserve: async (_before, signal) => {
+          retainPostFailure: diagnostic => publishOnce(observations,
+            'post-arm-failure-' + trial.trialId + '.json', canonical({ trialId: trial.trialId,
+              formalPostSha256: batchArm?.postSha256 ?? null, ...diagnostic })),
+          retainLatePostSettlement: diagnostic => publishOnce(observations,
+            'post-arm-late-settlement-' + trial.trialId + '.json', canonical({ trialId: trial.trialId,
+              formalPostSha256: batchArm?.postSha256 ?? null, ...diagnostic })),
+          postObserve: async (_before, signal, budget) => {
+            budget.mark('post_binding_publication');
             const post = batchArm ? observationPhase(batchArm.grant, trial) : qualification.post;
             if (batchArm) {
               const bytes = canonical(post);
               batchArm.postSha256 = digest(bytes);
               publishOnce(observations, 'formal-post-' + batchArm.postSha256 + '.json', bytes);
             }
+            budget.mark('observer_transport');
             const postTransport = synthetic ?? await verifiedObserverTransport(executionContext, 'post');
-            return observer(post, postTransport, false)(trial,
+            return observer(post, postTransport, false, { ...budget, signal })(trial,
               { attemptId: post.attemptId, challenge: post.challenge, observerDigest: post.observerDigest }, signal);
           }
         };
@@ -1109,7 +1128,7 @@ function openCollectionInternal(directory, { expectedMode, verifyEnvironment, fi
               exists(stagedLinks) ? stagedLinks : undefined,
             settledControllerSource: Boolean(verifiedMode && (batchArm || authority.qualificationGrantSha256)),
             postArm: runnerEvidenceQuiescent(result)
-              ? await postArmEvidence(scope.postObserve, observation, { fixture: mode === 'fixture', dispatchAt: gate.sample.at }) : undefined }) : fixtureArtifactIndex(root, prefix, trial);
+              ? await postArmEvidence(scope.postObserve, observation, { fixture: mode === 'fixture', dispatchAt: gate.sample.at, retainFailure: scope.retainPostFailure, retainLateSettlement: scope.retainLatePostSettlement }) : undefined }) : fixtureArtifactIndex(root, prefix, trial);
           artifactIndexId = indexIdentity(index);
           publishOnce(root, 'artifact-index-' + artifactIndexId + '.json', canonical(index));
           if (accountable) sealDisposition = index.disposition;

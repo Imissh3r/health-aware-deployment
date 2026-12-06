@@ -455,8 +455,11 @@ function renderAnalysis(input) {
     selectionRule: qualificationScope(context)
       ? 'Individual-arm qualification metrics only. Excluded from formal statistical contribution.'
       : mode === 'rehearsal' ? 'Individual rehearsal arms only. Excluded from formal paired analysis.' : 'Current WP4 round only. Original and superseded evidence remains in the inventory. Unresolved review excludes the pair.',
-    ...(manifest?.successor && { successorCoverage: { originalPlannedPairs: 24, successorPlannedPairs: 23,
-      originalProvenanceShortfalls: 1, transferredOutcomes: 0, dispositionSha256: manifest.successor.dispositionSha256 } }),
+    ...(manifest?.successor && { successorCoverage: { originalPlannedPairs: 24, successorPlannedPairs: manifest.pairs.length,
+      originalProvenanceShortfalls: manifest.successor.collection === 'formal-workflow-comparison-03' ? 2 : 1,
+      ...(manifest.successor.collection === 'formal-workflow-comparison-03' && {
+        historicalAuthenticatedPairs: 6, historicalConsumedStarts: 16, historicalPairsIncludedInCurrentAggregates: false
+      }), transferredOutcomes: 0, dispositionSha256: manifest.successor.dispositionSha256 } }),
     pairedDifference: mode === 'rehearsal' ? null : 'C minus H',
     quantileMethod: mode === 'rehearsal' ? null : 'Linear interpolation at (n - 1) * p',
     provenanceStatus: audit.status,

@@ -15,6 +15,29 @@ export const formalSuccessor = Object.freeze({
   settlementEvidencePath: '/home/sree_odin/health-aware-deployment-evidence/gate-f-formal-01-disposition-support.json'
 });
 
+// Exact second succession only. The first succession remains readable.
+export const formalSuccessor03 = Object.freeze({
+  collection: 'formal-workflow-comparison-03',
+  originalCollection: formalSuccessor.collection,
+  originalRevision: '05789d2d9000b1626c22299dd69f35790d96fe4b',
+  originalManifestSha256: '16907aba51d124261b682121433a66190a81458054a6ad38f64ed79f8300eb8d',
+  originalHead: 'abfd95dad6fc8b90692d4ec7a58ee7ac2db32ec3178f8d437f78368e5f218b0c',
+  originalHeadSha256: '11e5c137dea75f14658bcf766495aa65eaf481634bfe57d930a7cba37b7bd5a5',
+  originalDispositionSha256: 'aac9ac6a0f9e6b636c15d5874c2d83673cf842e0b301a75c0ed90f69f20a0816',
+  originalSupportSha256: '6421adb73f4a308fc5e4df56f66d88387a8cf66f27e9161f7bed5b100d55fc39',
+  disposition: 'gate-f-formal-02-permanent-disposition.json',
+  support: 'gate-f-formal-02-disposition-support.json',
+  epoch: '4274ef13c76b1b898e7ed244484c4e9f444504637caee356507f35044ff65de3',
+  claimSha256: 'a66f1404ce1fc12069143b0a98098bf96e525eeafc46e012bacc610e399ebbeb',
+  bindingSha256: '7e2da4660d2ecce0eb19b56b9dc240bf8917e1e4cca04ca530684f7357f97659',
+  attemptId: 'aa7dca05-a647-4527-8503-a5591eff03ad',
+  transcriptSha256: '3706a9325191bc5351a48a10b71f98a42098c56257845d3233b8f46cd1096649',
+  terminalSha256: '06854b812c94fb09041ca0c81fe90472422949b18d36b75bb1a1d7456336177d',
+  partialIndexId: 'c8c5ec18620e92ea3d54274a532c1d8f1092310b0ee4379a5904d49a01bb340c'
+});
+
+export const successorCollection = scope => scope?.collection ?? formalSuccessor.collection;
+
 const maxBatchNs = 90n * 60n * 1_000_000_000n;
 const maxSettlementAgeNs = 60_000_000_000n;
 
@@ -49,6 +72,10 @@ export function validateFormalBatch(batch, approval, manifest, at, boot) {
     (replacement || batch.schema === 'formal-batch/v1'), 'Invalid formal batch record');
   checkFormalScope(batch, approval);
   checkBatchWindow(batch, at, boot);
+  if (manifest.successor?.collection === formalSuccessor03.collection) {
+    insist(approval.collection === formalSuccessor03.collection && !replacement && ['S2', 'S3'].includes(batch.scenario),
+      'The second successor may execute only original S2/S3 assignments');
+  }
   if (replacement) {
     insist(batch.scheduleId === manifest.scheduleId && ['S1','S2','S3'].includes(batch.scenario) &&
       isDigest(batch.decisionSha256) && Array.isArray(batch.assignments) && batch.assignments.length === 2 &&

@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, readlinkS
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { identity, digest, insist, isDigest, parseRecord, readVerified } from './provenance-records.mjs';
 import { observeRehearsalEnvironment } from './rehearsal-environment.mjs';
-import { exactFields, hostBoot, formalSuccessor } from './formal-authorization.mjs';
+import { exactFields, hostBoot, formalSuccessor, formalSuccessor03 } from './formal-authorization.mjs';
 
 function exactDirectory(path) {
   insist(isAbsolute(path) && realpathSync(path) === path && statSync(path).isDirectory(), 'Unverified registered root');
@@ -108,7 +108,74 @@ export function validateFormalSuccessorDisposition(disposition) {
   'Unapproved original formal collection disposition');
 }
 
+// Exact historical exception for collection 02. The pending file must remain
+// byte-identical and is never eligible as an active observer claim.
+export function validateSecondSuccessorDisposition(disposition, support) {
+  const prior = formalSuccessor03;
+  insist(exactFields(disposition, 'schema status originalCollection originalRevision originalManifestSha256 originalHead originalHeadSha256 successorCollection plannedPairs originalStarts historicalStarts authenticatedPairs provenanceShortfalls transferredOutcomes originalExecutionProhibited retainsPartialSeal retainsHistoricalHold settlementEvidenceSha256') &&
+    disposition.schema === 'formal-successor-disposition/v2' && disposition.status === 'permanently_discontinued' &&
+    ['originalCollection','originalRevision','originalManifestSha256','originalHead','originalHeadSha256']
+      .every(key => disposition[key] === prior[key]) && disposition.successorCollection === prior.collection &&
+    disposition.plannedPairs === 24 && disposition.originalStarts === 14 && disposition.historicalStarts === 16 &&
+    disposition.authenticatedPairs === 6 && disposition.provenanceShortfalls === 2 && disposition.transferredOutcomes === 0 &&
+    disposition.originalExecutionProhibited === true && disposition.retainsPartialSeal === true &&
+    disposition.retainsHistoricalHold === true && isDigest(disposition.settlementEvidenceSha256),
+  'Unapproved second formal succession');
+  insist(exactFields(support, 'schema stoppedHead claimSha256 bindingSha256 transcriptSha256 terminalSha256 partialIndexId epoch diagnosticAcceptanceSha256 passiveEvidenceSha256 observerState currentOperations independentBackendTermination') &&
+    support.schema === 'formal-02-observer-disposition-support/v1' && support.stoppedHead === prior.originalHead &&
+    ['claimSha256','bindingSha256','transcriptSha256','terminalSha256','partialIndexId','epoch']
+      .every(key => support[key] === prior[key]) &&
+    isDigest(support.diagnosticAcceptanceSha256) && isDigest(support.passiveEvidenceSha256) &&
+    support.observerState === 'historical_claim_preserved_current_backend_clear' &&
+    support.currentOperations === 'settled' && support.independentBackendTermination === 'not_assessed',
+  'Unapproved exact observer HOLD disposition');
+}
+
+const secondEvidence = dirname(formalSuccessor.dispositionPath);
+const secondObserverRoot = join(secondEvidence, formalSuccessor03.originalCollection + '-commitments', formalSuccessor03.originalCollection);
+const secondCandidate = repository => join(repository, 'experiments/results', formalSuccessor03.originalCollection);
+
+function verifySecondSuccessor(scope, repository, collection) {
+  const prior = formalSuccessor03;
+  insist(scope.collection === prior.collection && collection === prior.collection, 'Incorrect second successor scope');
+  const bytes = readVerified(secondEvidence, prior.disposition);
+  insist(digest(bytes) === scope.dispositionSha256, 'Second successor disposition differs');
+  const disposition = parseRecord(bytes), supportBytes = readVerified(secondEvidence, prior.support);
+  insist(digest(supportBytes) === disposition.settlementEvidenceSha256, 'Second successor settlement evidence differs');
+  const support = parseRecord(supportBytes);
+  validateSecondSuccessorDisposition(disposition, support);
+  const accepted = readVerified(secondEvidence, 'gate-f-formal-02-observer-diagnostic-acceptance.json');
+  const passive = readVerified(secondEvidence, 'gate-f-formal-02-observer-passive-evidence.json');
+  insist(digest(accepted) === support.diagnosticAcceptanceSha256 && digest(passive) === support.passiveEvidenceSha256,
+    'Current observer settlement review evidence differs');
+  const diagnostic = parseRecord(accepted);
+  insist(diagnostic.schema === 'formal-02-observer-diagnostic-acceptance/v1' && diagnostic.status === 'accepted' &&
+    diagnostic.head === prior.originalHead && diagnostic.claimSha256 === prior.claimSha256 &&
+    diagnostic.unclassifiedBackends === 0 && diagnostic.readOnly === true &&
+    diagnostic.rollbackAcknowledged === true && diagnostic.clientCompletionAttributable === true &&
+    diagnostic.independentBackendTermination === 'not_assessed',
+    'Current observer diagnostic acceptance is insufficient');
+  insist(digest(readVerified(secondEvidence, basename(formalSuccessor.dispositionPath))) === prior.originalDispositionSha256 &&
+    digest(readVerified(secondEvidence, basename(formalSuccessor.settlementEvidencePath))) === prior.originalSupportSha256,
+  'Prior permanent disposition evidence differs');
+  insist(digest(readVerified(secondCandidate(repository), 'manifest.json')) === prior.originalManifestSha256 &&
+    digest(readVerified(secondCandidate(repository), 'ledger/000042.json')) === prior.terminalSha256 &&
+    digest(readVerified(secondObserverRoot, 'commitments/000000000029.json')) === prior.originalHeadSha256,
+  'Stopped formal checkpoint changed');
+  const claim = readVerified(secondObserverRoot, 'observer-pending.json');
+  const binding = readVerified(secondObserverRoot, 'formal-post-' + prior.bindingSha256 + '.json');
+  const index = parseRecord(readVerified(secondCandidate(repository), 'artifact-index-' + prior.partialIndexId + '.json'));
+  insist(digest(claim) === prior.claimSha256 &&
+    digest(readVerified(secondObserverRoot, 'observer-attempt-' + prior.attemptId + '.json')) === prior.claimSha256 &&
+    digest(binding) === prior.bindingSha256 && parseRecord(binding).attemptId === prior.attemptId &&
+    parseRecord(claim).attempt === identity('production-observer-binding', parseRecord(binding)) &&
+    digest(readVerified(secondObserverRoot, 'observer-transcript-' + prior.attemptId + '.json')) === prior.transcriptSha256 &&
+    identity('artifact-index', index) === prior.partialIndexId && index.disposition === 'partial' &&
+    index.producers.post_arm_observer === 'uncertain', 'Historical observer or partial seal differs');
+}
+
 export function verifyFormalSuccessor(scope, repository, collection) {
+  if (scope.collection === formalSuccessor03.collection) return verifySecondSuccessor(scope, repository, collection);
   insist(collection === formalSuccessor.collection, 'Incorrect formal successor collection');
   const path = formalSuccessor.dispositionPath;
   const bytes = readVerified(dirname(path), basename(path));
@@ -124,6 +191,25 @@ export function verifyFormalSuccessor(scope, repository, collection) {
 }
 
 export function verifySuccessorSettlementScope(profile, repository, scope) {
+  if (scope.collection === formalSuccessor03.collection) {
+    const prior = formalSuccessor03;
+    const previous = formalSuccessor.originalCollection;
+    const fullPriorRoots = [secondCandidate(repository), dirname(secondObserverRoot),
+      join(secondEvidence, prior.originalCollection + '-backup'),
+      join(repository, 'experiments/results', previous), join(secondEvidence, previous + '-commitments'),
+      join(secondEvidence, previous + '-backup')];
+    insist(profile.records[join(secondEvidence, prior.disposition)] === scope.dispositionSha256 &&
+      profile.records[formalSuccessor.dispositionPath] === prior.originalDispositionSha256 &&
+      profile.records[formalSuccessor.settlementEvidencePath] === prior.originalSupportSha256 &&
+      profile.records[join(secondObserverRoot, 'commitments/000000000029.json')] === prior.originalHeadSha256 &&
+      profile.historical[dirname(secondObserverRoot)]?.[prior.originalCollection + '/observer-pending.json'] === prior.claimSha256 &&
+      fullPriorRoots.every(path => Object.hasOwn(profile.historical, path) && profile.roots.some(item => item.path === path)) &&
+      [secondObserverRoot, join(secondEvidence, previous + '-commitments', previous)].every(path => profile.observerRoots.includes(path)) &&
+      ['/tmp/workflow-comparison-formal-01-reports', '/tmp/workflow-comparison-formal-02-reports'].every(path =>
+        (Object.hasOwn(profile.historical, path) && profile.roots.some(item => item.path === path)) || profile.absent.includes(path)),
+    'Second succession lacks exact historical anchors');
+    return;
+  }
   const original = formalSuccessor.originalCollection;
   const evidence = dirname(formalSuccessor.dispositionPath);
   const candidate = join(repository, 'experiments/results', original);
@@ -191,6 +277,7 @@ function verifyProfile(profile, { repository, candidate, commitmentRoot, collect
     if (pendingRegistration && path === activeObserverRoot) continue;
     exactDirectory(path);
     insist(registered.has(path) || registered.has(dirname(path)), 'Unknown observer root');
+    if (successor?.collection === formalSuccessor03.collection && path === secondObserverRoot) continue;
     insist(!lstatSync(join(path, 'observer-pending.json'), { throwIfNoEntry: false }), 'Unresolved observer work');
   }
 }
