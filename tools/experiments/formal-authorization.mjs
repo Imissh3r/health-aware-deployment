@@ -36,6 +36,24 @@ export const formalSuccessor03 = Object.freeze({
   partialIndexId: 'c8c5ec18620e92ea3d54274a532c1d8f1092310b0ee4379a5904d49a01bb340c'
 });
 
+// Exact recovery after the unused collection 03 lost its admitted runtime.
+export const formalSuccessor04 = Object.freeze({
+  collection: 'formal-workflow-comparison-04',
+  originalCollection: formalSuccessor03.collection,
+  originalRevision: '3c10d22792e20b04511a53856af6a9a016e9897f',
+  freezeSha256: '25042308c3b7d572938c1b1a6c0035783da2e42459212b2179013bc25d2456bd',
+  manifestSha256: 'e7c87fcd1469cdc70b857e96117e4730183f28b552f872f029a90df6cbd772be',
+  approvalSha256: '45b27bbe1ac589a00f7d2ec33ee743bdc318b0fb0ce34d9e19dad1c1a4a8d41c',
+  genesis: '04bbd884ccea85c33ec35214cf2b19a8d9c514cd2f4646804ddbe35643d27e23',
+  genesisSha256: 'd5837587d41e4d57e2e36d2472c163ed2df475f3f02988bc396878452a948d41',
+  disposition02Sha256: '174b12dfce498463ac97320992461e725179f854c3eb340530b7cd379f829c20',
+  custodySha256: 'b28bb1d4870726411c85e491426eaeffcaad2e172e739f05a73357fae2430961',
+  disposition: 'gate-f-formal-03-unused-genesis-disposition.json',
+  restoration: 'gate-f-formal-03-postrestart-runtime.json'
+});
+export const suffixSuccessor = scope =>
+  [formalSuccessor03.collection, formalSuccessor04.collection].includes(scope?.collection);
+
 export const successorCollection = scope => scope?.collection ?? formalSuccessor.collection;
 
 const maxBatchNs = 90n * 60n * 1_000_000_000n;
@@ -72,8 +90,8 @@ export function validateFormalBatch(batch, approval, manifest, at, boot) {
     (replacement || batch.schema === 'formal-batch/v1'), 'Invalid formal batch record');
   checkFormalScope(batch, approval);
   checkBatchWindow(batch, at, boot);
-  if (manifest.successor?.collection === formalSuccessor03.collection) {
-    insist(approval.collection === formalSuccessor03.collection && !replacement && ['S2', 'S3'].includes(batch.scenario),
+  if (suffixSuccessor(manifest.successor)) {
+    insist(approval.collection === successorCollection(manifest.successor) && !replacement && ['S2', 'S3'].includes(batch.scenario),
       'The second successor may execute only original S2/S3 assignments');
   }
   if (replacement) {

@@ -261,9 +261,9 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
     JSON.stringify(retained.qualificationExecution) === JSON.stringify(strict.qualificationExecution) &&
     JSON.stringify(retained.productionObserver) === JSON.stringify(strict.productionObserver) &&
     JSON.stringify(retained.configuration) === JSON.stringify(strict.configuration), 'Retained approval differs from execution scope');
-  const { formalSuccessor, formalSuccessor03, successorCollection } = await import('./formal-authorization.mjs');
+  const { formalSuccessor, formalSuccessor03, formalSuccessor04, successorCollection } = await import('./formal-authorization.mjs');
   const successor = wrapper.manifest.successor;
-  if (successor || [formalSuccessor.collection, formalSuccessor03.collection].includes(strict.collection)) {
+  if (successor || [formalSuccessor.collection, formalSuccessor03.collection, formalSuccessor04.collection].includes(strict.collection)) {
     const { verifyFormalSuccessor } = await import('./formal-settlement.mjs');
     requireCondition(strict.mode === 'formal' && successor && strict.collection === successorCollection(successor) && candidate === join(root, 'experiments/results', successorCollection(successor)),
       'Incorrect formal successor execution scope');
@@ -271,7 +271,7 @@ export async function openApprovedCollection({ approvalPath, approvalSha256, boo
   }
   let formal;
   if (formalPath !== undefined || formalSha256 !== undefined) {
-    requireCondition(strict.collection !== formalSuccessor03.originalCollection,
+    requireCondition(![formalSuccessor03.originalCollection, formalSuccessor04.originalCollection].includes(strict.collection),
       'The second successor revision cannot execute the preceding collection');
     requireCondition(strict.formalExecution === 'bounded-batch/v1', 'Missing immutable formal execution policy');
     const isolated = syntheticFormal && [root, candidate, approvalPath, strict.commitmentRoot].every(insideTemporary) &&

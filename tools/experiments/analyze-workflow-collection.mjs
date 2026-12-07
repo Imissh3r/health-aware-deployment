@@ -1,3 +1,4 @@
+import { suffixSuccessor } from './formal-authorization.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
@@ -456,8 +457,8 @@ function renderAnalysis(input) {
       ? 'Individual-arm qualification metrics only. Excluded from formal statistical contribution.'
       : mode === 'rehearsal' ? 'Individual rehearsal arms only. Excluded from formal paired analysis.' : 'Current WP4 round only. Original and superseded evidence remains in the inventory. Unresolved review excludes the pair.',
     ...(manifest?.successor && { successorCoverage: { originalPlannedPairs: 24, successorPlannedPairs: manifest.pairs.length,
-      originalProvenanceShortfalls: manifest.successor.collection === 'formal-workflow-comparison-03' ? 2 : 1,
-      ...(manifest.successor.collection === 'formal-workflow-comparison-03' && {
+      originalProvenanceShortfalls: suffixSuccessor(manifest.successor) ? 2 : 1,
+      ...(suffixSuccessor(manifest.successor) && {
         historicalAuthenticatedPairs: 6, historicalConsumedStarts: 16, historicalPairsIncludedInCurrentAggregates: false
       }), transferredOutcomes: 0, dispositionSha256: manifest.successor.dispositionSha256 } }),
     pairedDifference: mode === 'rehearsal' ? null : 'C minus H',

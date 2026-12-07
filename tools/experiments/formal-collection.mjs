@@ -4,7 +4,7 @@ import {
   closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, realpathSync, unlinkSync
 } from 'node:fs';
-import { checkBatchWindow, checkNextFormalArm, checkSettlementFreshness, checkSettlementRecord, hostBoot, exactFields, formalSuccessor, formalSuccessor03, successorCollection } from './formal-authorization.mjs';
+import { checkBatchWindow, checkNextFormalArm, checkSettlementFreshness, checkSettlementRecord, hostBoot, exactFields, formalSuccessor, formalSuccessor03, formalSuccessor04, suffixSuccessor, successorCollection } from './formal-authorization.mjs';
 import { noOperationalHolder, verifyFormalRoots, verifyFormalSettlement, verifyFormalSuccessor } from './formal-settlement.mjs';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -79,12 +79,13 @@ export function generateCollectionManifest({ seed, gitRevision = null, frozen = 
   requireCondition(['Draft v1.2', 'Controlled v1.3'].includes(protocolRevision), 'Unknown formal protocol revision');
   const provenance = { schemaVersion: 1, protocolRevision, algorithm, seed, gitRevision, frozen: environment };
   if (successor !== undefined) {
-    const next = successor.collection === formalSuccessor03.collection;
+    const next = suffixSuccessor(successor);
     requireCondition(exactFields(successor, next ? 'collection dispositionSha256' : 'dispositionSha256') &&
       matches(hexDigest, successor.dispositionSha256) && protocolRevision === 'Controlled v1.3' &&
       seed === formalSuccessor.seed && gitRevision && gitRevision !== formalSuccessor.originalRevision &&
-      (!next || gitRevision !== formalSuccessor03.originalRevision) && environment, 'Invalid exact formal successor scope');
-    provenance.successor = next ? { collection: formalSuccessor03.collection, dispositionSha256: successor.dispositionSha256 }
+      (!next || gitRevision !== formalSuccessor03.originalRevision) &&
+      (successor.collection !== formalSuccessor04.collection || gitRevision !== formalSuccessor04.originalRevision) && environment, 'Invalid exact formal successor scope');
+    provenance.successor = next ? { collection: successor.collection, dispositionSha256: successor.dispositionSha256 }
       : { dispositionSha256: successor.dispositionSha256 };
   }
   const scheduleId = 'wc-' + sha256(json(provenance));
@@ -107,7 +108,7 @@ export function generateCollectionManifest({ seed, gitRevision = null, frozen = 
     });
   });
   if (successor !== undefined) {
-    pairs.splice(0, successor.collection === formalSuccessor03.collection ? 8 : 1);
+    pairs.splice(0, suffixSuccessor(successor) ? 8 : 1);
     for (const pair of pairs) {
       const originalPairId = formalSuccessor.originalScheduleId + pair.pairId.slice(scheduleId.length);
       pair.originalObligation = { pairId: originalPairId, arms: pair.original.arms.map(({ arm, trialId, driverRunId }) => ({
@@ -165,7 +166,7 @@ function publish(path, value) {
 
 export function initializeCollection(directory, manifest, { mode = 'formal' } = {}) {
   validateCollectionPlan(mode, manifest);
-  if (mode === 'formal' && (manifest.successor || [formalSuccessor.collection, formalSuccessor03.collection].includes(basename(directory)))) {
+  if (mode === 'formal' && (manifest.successor || [formalSuccessor.collection, formalSuccessor03.collection, formalSuccessor04.collection].includes(basename(directory)))) {
     requireCondition(manifest.successor && resolve(directory) === join(repo, 'experiments/results', successorCollection(manifest.successor)),
       'Incorrect formal successor initialization root');
     verifyFormalSuccessor(manifest.successor, repo, basename(directory));

@@ -1,8 +1,9 @@
 import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, readlinkSync, openSync, closeSync, fstatSync, constants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { identity, digest, insist, isDigest, parseRecord, readVerified } from './provenance-records.mjs';
+import { openCommitments } from './provenance-receipts.mjs';
 import { observeRehearsalEnvironment } from './rehearsal-environment.mjs';
-import { exactFields, hostBoot, formalSuccessor, formalSuccessor03 } from './formal-authorization.mjs';
+import { exactFields, hostBoot, formalSuccessor, formalSuccessor03, formalSuccessor04, suffixSuccessor } from './formal-authorization.mjs';
 
 function exactDirectory(path) {
   insist(isAbsolute(path) && realpathSync(path) === path && statSync(path).isDirectory(), 'Unverified registered root');
@@ -174,7 +175,60 @@ function verifySecondSuccessor(scope, repository, collection) {
     index.producers.post_arm_observer === 'uncertain', 'Historical observer or partial seal differs');
 }
 
+export function validateUnusedGenesisDisposition(record) {
+  const prior = formalSuccessor04;
+  insist(exactFields(record, 'schema status collection successorCollection freezeSha256 manifestSha256 approvalSha256 genesis genesisSha256 custodySha256 restorationSha256 previousBoot currentBoot starts grants dispatchIntents outcomes currentClaims authenticatedPairs plannedStudyPairs historicalStarts historicalAuthenticatedPairs provenanceShortfalls transferredOutcomes dispatchProhibited lostNamespaces') &&
+    record.schema === 'formal-unused-genesis-disposition/v1' && record.status === 'permanently_discontinued_unused_genesis' &&
+    record.collection === prior.originalCollection && record.successorCollection === prior.collection &&
+    ['freezeSha256','manifestSha256','approvalSha256','genesis','genesisSha256','custodySha256'].every(key => record[key] === prior[key]) &&
+    isDigest(record.restorationSha256) && record.previousBoot === 'ec9ec8f1-6517-49ee-8e32-62c2a9112c7e' &&
+    record.currentBoot === '32e43222-5442-45b3-b0b3-7e61285a5f8c' && record.dispatchProhibited === true &&
+    ['starts','grants','dispatchIntents','outcomes','currentClaims','authenticatedPairs','transferredOutcomes'].every(key => record[key] === 0) &&
+    record.plannedStudyPairs === 24 && record.historicalStarts === 16 && record.historicalAuthenticatedPairs === 6 &&
+    record.provenanceShortfalls === 2 && JSON.stringify(record.lostNamespaces) === JSON.stringify([
+      '/tmp/workflow-comparison-formal-02-reports','/tmp/workflow-comparison-formal-03-reports','/tmp/gate-f-formal-03-observer-timing-01']),
+  'Unapproved unused-genesis disposition');
+}
+
+const restartCustody = join(secondEvidence, 'gate-f-03-postrestart-historical-custody');
+const original03Candidate = repository => join(repository,'experiments/results',formalSuccessor04.originalCollection);
+const original03Root = join(secondEvidence,formalSuccessor04.originalCollection + '-commitments');
+const original03Observer = join(original03Root,formalSuccessor04.originalCollection);
+
+function verifyRestartSuccessor(scope, repository, collection) {
+  const prior = formalSuccessor04;
+  insist(scope.collection === prior.collection && collection === prior.collection, 'Incorrect restart successor scope');
+  verifySecondSuccessor({collection:formalSuccessor03.collection,dispositionSha256:prior.disposition02Sha256},
+    repository,formalSuccessor03.collection);
+  const bytes=readVerified(secondEvidence,prior.disposition);
+  insist(digest(bytes)===scope.dispositionSha256, 'Unused-genesis disposition bytes differ');
+  const record=parseRecord(bytes);
+  validateUnusedGenesisDisposition(record);
+  insist(digest(readVerified(secondEvidence,'gate-f-formal-03-freeze.json'))===prior.freezeSha256 &&
+    digest(readVerified(secondEvidence,prior.restoration))===record.restorationSha256, 'Historical freeze or restoration evidence differs');
+  const restoration=parseRecord(readVerified(secondEvidence,prior.restoration),{exact:false});
+  insist(restoration.boot===record.currentBoot,'Restoration boot evidence differs');
+  const custody=readVerified(restartCustody,'historical-relocation-inventory.json');
+  insist(digest(custody)===prior.custodySha256,'Historical relocation record differs');
+  for(const entry of JSON.parse(custody).payloads) {
+    insist(dirname(entry.recoveredPath)===restartCustody &&
+      digest(readVerified(restartCustody,basename(entry.recoveredPath)))===entry.sha256,'Recovered historical payload differs');
+  }
+  const candidate=original03Candidate(repository);
+  const approval=readVerified(original03Observer,'approval.json');
+  insist(digest(readVerified(candidate,'manifest.json'))===prior.manifestSha256 && digest(approval)===prior.approvalSha256 &&
+    readdirSync(candidate).sort().join(',')==='ledger,manifest.json' && readdirSync(join(candidate,'ledger')).length===0 &&
+    readdirSync(original03Observer).sort().join(',')==='approval.json,commitments',
+  'Discontinued collection 03 is no longer an unused genesis');
+  const store=openCommitments({root:original03Root,repository,candidate,collection:prior.originalCollection,
+    approvalId:identity('approval',parseRecord(approval))});
+  const reopened=store.resolveHead([],prior.genesis);
+  insist(reopened.chain.length===1 && reopened.unacknowledged===0 && digest(reopened.head.bytes)===prior.genesisSha256,
+    'Unused genesis commitment differs');
+}
+
 export function verifyFormalSuccessor(scope, repository, collection) {
+  if (scope.collection === formalSuccessor04.collection) return verifyRestartSuccessor(scope, repository, collection);
   if (scope.collection === formalSuccessor03.collection) return verifySecondSuccessor(scope, repository, collection);
   insist(collection === formalSuccessor.collection, 'Incorrect formal successor collection');
   const path = formalSuccessor.dispositionPath;
@@ -191,6 +245,18 @@ export function verifyFormalSuccessor(scope, repository, collection) {
 }
 
 export function verifySuccessorSettlementScope(profile, repository, scope) {
+  if (scope.collection === formalSuccessor04.collection) {
+    const prior=formalSuccessor04;
+    verifySuccessorSettlementScope(profile,repository,{collection:formalSuccessor03.collection,dispositionSha256:prior.disposition02Sha256});
+    insist(profile.records[join(secondEvidence,prior.disposition)]===scope.dispositionSha256 &&
+      profile.records[join(restartCustody,'historical-relocation-inventory.json')]===prior.custodySha256 &&
+      [original03Candidate(repository),original03Root,join(secondEvidence,prior.originalCollection+'-backup'),restartCustody]
+        .every(path=>Object.hasOwn(profile.historical,path)&&profile.roots.some(item=>item.path===path)) &&
+      profile.observerRoots.includes(original03Observer) &&
+      ['/tmp/workflow-comparison-formal-02-reports','/tmp/workflow-comparison-formal-03-reports','/tmp/gate-f-formal-03-observer-timing-01']
+        .every(path=>profile.absent.includes(path)), 'Restart succession lacks exact historical custody anchors');
+    return;
+  }
   if (scope.collection === formalSuccessor03.collection) {
     const prior = formalSuccessor03;
     const previous = formalSuccessor.originalCollection;
@@ -277,7 +343,7 @@ function verifyProfile(profile, { repository, candidate, commitmentRoot, collect
     if (pendingRegistration && path === activeObserverRoot) continue;
     exactDirectory(path);
     insist(registered.has(path) || registered.has(dirname(path)), 'Unknown observer root');
-    if (successor?.collection === formalSuccessor03.collection && path === secondObserverRoot) continue;
+    if (suffixSuccessor(successor) && path === secondObserverRoot) continue;
     insist(!lstatSync(join(path, 'observer-pending.json'), { throwIfNoEntry: false }), 'Unresolved observer work');
   }
 }
