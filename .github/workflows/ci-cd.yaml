@@ -1,0 +1,69 @@
+name: CI and GHCR delivery
+
+on:
+  push:
+    branches: [ci-cd-integration]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Run isolated tests
+        run: >-
+          node --test
+          tools/driver/driver.test.mjs
+          tools/controller/monitor.test.mjs
+          tools/controller/init-nginx-runtime.test.mjs
+          tools/controller/conventional-release.test.mjs
+          tools/experiments/workflow-client-classifier.test.mjs
+          tools/experiments/reset-focused.test.mjs
+      - name: Validate sample application Docker build
+        run: docker build -t sample-app:ci ./apps/sample-app
+
+  publish:
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci-cd-integration' && github.repository == 'Imissh3r/health-aware-deployment'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/imissh3r/health-aware-deployment
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image to publish
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "${IMAGE}:sha-${GITHUB_SHA}" ./apps/sample-app
+      - name: Publish and record the registry digest
+        id: publish
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          tag="${IMAGE}:sha-${GITHUB_SHA}"
+          push_log="$(mktemp)"
+          docker push "$tag" | tee "$push_log"
+          digest="$(awk '$2 == "digest:" { print $3 }' "$push_log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\nimage=%s@%s\n' "$digest" "$IMAGE" "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Commit tag: `%s`\n\nDeploy by digest: `%s@%s`\n' \
+            "$tag" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
