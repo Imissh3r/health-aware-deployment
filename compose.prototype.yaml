@@ -1,8 +1,13 @@
 name: health-aware-prototype
 
 services:
+  db:
+    image: postgres:17.12
+    volumes: !override
+      - db-data-wp4a:/var/lib/postgresql/data
+
   app:
-    image: health-aware-prototype-app:wp3
+    image: health-aware-prototype-app:wp4a
     ports: !reset []
     environment: &metrics_environment
       APP_VERSION: "1.0.0"
@@ -12,26 +17,27 @@ services:
       RESPONSE_DELAY_MS: "0"
 
   candidate:
-    image: health-aware-prototype-candidate:wp3
+    image: health-aware-prototype-candidate:wp4a
     environment:
       <<: *metrics_environment
       APP_VERSION: "2.0.0"
 
   nginx:
+    image: nginx:1.30.9-alpine
     ports: !override
       - "127.0.0.1:38080:80"
 
   prometheus:
-    image: prom/prometheus:v3.9.1
+    image: prom/prometheus:v3.13.7
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
     volumes:
       - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus-data:/prometheus
+      - prometheus-data-wp4a:/prometheus
 
   grafana:
-    image: grafana/grafana:12.3.1
+    image: grafana/grafana:13.4.0-ubuntu
     environment:
       GF_SECURITY_ADMIN_USER: ${PROTOTYPE_GRAFANA_USER:?Set PROTOTYPE_GRAFANA_USER}
       GF_SECURITY_ADMIN_PASSWORD: ${PROTOTYPE_GRAFANA_PASSWORD:?Set PROTOTYPE_GRAFANA_PASSWORD}
@@ -40,8 +46,10 @@ services:
     volumes:
       - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
-      - grafana-data:/var/lib/grafana
+      - grafana-data-wp4a:/var/lib/grafana
 
 volumes:
-  prometheus-data:
-  grafana-data:
+  db-data: !reset null
+  db-data-wp4a:
+  prometheus-data-wp4a:
+  grafana-data-wp4a:

@@ -1,5 +1,5 @@
 # Use Node.js 24 on a lightweight Debian image
-FROM node:24-bookworm-slim AS ui-build
+FROM node:24.24.0-bookworm-slim AS ui-build
 
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json ./
@@ -7,7 +7,7 @@ RUN npm ci
 COPY ui/index.html ui/vite.config.js ui/main.jsx ui/App.jsx ui/styles.css ./
 RUN npm run build
 
-FROM node:24-bookworm-slim
+FROM node:24.24.0-bookworm-slim
 
 # Set the working directory inside the container
 WORKDIR /app

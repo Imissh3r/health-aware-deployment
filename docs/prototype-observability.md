@@ -1,14 +1,20 @@
 # Prototype observability
 
 Run these commands from the root of the `prototype-integration` worktree
-using Node.js 24, Bash, OpenSSL and Docker Compose v5.7.0. The overlay uses
-Prometheus `prom/prometheus:v3.9.1`, Grafana `grafana/grafana:12.3.1`,
-and the base PostgreSQL 17 and Nginx stable Alpine images. It builds
-`health-aware-prototype-app:wp3` and `health-aware-prototype-candidate:wp3`
-from the same accepted app source. Runtime version settings distinguish
+using Node.js 24.24.0 LTS, Bash, OpenSSL and Docker Compose v5.7.0. The overlay uses
+Prometheus `prom/prometheus:v3.13.7`, Grafana `grafana/grafana:13.4.0-ubuntu`,
+and PostgreSQL 17.12 and Nginx 1.30.9 Alpine images. It builds
+`health-aware-prototype-app:wp4a` and `health-aware-prototype-candidate:wp4a`
+from the same modernized app source. Runtime version settings distinguish
 the stable (1.0.0) and candidate (2.0.0) services.
 
 ## Isolated startup
+
+For the existing prototype, keep `.env.prototype` and start with the
+validated `-wp4a` volume copies. See the [modernization runbook](prototype-modernization.md)
+before migrating an existing WP3 installation. The credential creation
+command below applies only to a fresh project.
+
 
 On first use, verify that the project name and both ports are available.
 Generate the ignored private environment file once. Keep the same file
@@ -47,7 +53,7 @@ docker compose config --images
 docker compose pull --policy missing db nginx prometheus grafana
 docker run --rm --network none --entrypoint /bin/promtool \
   --mount "type=bind,src=$PWD/infra/prometheus/prometheus.yml,dst=/etc/prometheus/prometheus.yml,readonly" \
-  prom/prometheus:v3.9.1 check config /etc/prometheus/prometheus.yml
+  prom/prometheus:v3.13.7 check config /etc/prometheus/prometheus.yml
 docker compose build app candidate
 docker compose up -d --no-build --pull never --wait --wait-timeout 120
 ```
@@ -110,11 +116,11 @@ the existing controller. This check does not exercise promotion or recovery.
 ## Storage and shutdown
 
 Prometheus uses `storage.tsdb.retention.time: 90d` and the persistent
-`health-aware-prototype_prometheus-data` volume. This policy applies to
+`health-aware-prototype_prometheus-data-wp4a` volume. This policy applies to
 operational monitoring data only. It is a time window, so disk use depends
 on sample volume and series cardinality. While running, inspect usage with
 `docker compose exec -T prometheus du -sh /prometheus` and inspect the
-volume identity with `docker volume inspect health-aware-prototype_prometheus-data`.
+volume identity with `docker volume inspect health-aware-prototype_prometheus-data-wp4a`.
 
 ```bash
 docker compose --project-name health-aware-prototype stop grafana prometheus nginx candidate app db

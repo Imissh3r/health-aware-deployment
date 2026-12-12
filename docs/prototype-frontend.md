@@ -1,6 +1,6 @@
 # Prototype workload interface
 
-Use Node.js 24. The frontend pins React and React DOM 19.2.7, Vite 7.3.8, and
+Use Node.js 24.24.0 LTS. The frontend pins React and React DOM 19.3.1, Vite 8.4.2, and
 the DOM test tools in its package manifest and lockfile. From the worktree root:
 
 ```bash

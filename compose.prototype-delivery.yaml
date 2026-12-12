@@ -1,0 +1,5 @@
+services:
+  candidate:
+    build: !reset null
+    image: ghcr.io/imissh3r/health-aware-deployment@${PROTOTYPE_CANDIDATE_DIGEST:?Set the digest recorded by the prototype delivery workflow}
+    pull_policy: missing
