@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 2s
+
+storage:
+  tsdb:
+    retention:
+      time: 90d
+
+scrape_configs:
+  - job_name: sample-app
+    metrics_path: /metrics
+    static_configs:
+      - targets: [app:9464]
+        labels:
+          slot: stable
+      - targets: [candidate:9464]
+        labels:
+          slot: candidate

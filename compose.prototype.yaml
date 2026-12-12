@@ -1,0 +1,47 @@
+name: health-aware-prototype
+
+services:
+  app:
+    image: health-aware-prototype-app:wp1
+    ports: !reset []
+    environment: &metrics_environment
+      APP_VERSION: "1.0.0"
+      METRICS_ENABLED: "true"
+      METRICS_PORT: "9464"
+      ERROR_EVERY_N_REQUESTS: "0"
+      RESPONSE_DELAY_MS: "0"
+
+  candidate:
+    image: health-aware-prototype-candidate:wp1
+    environment:
+      <<: *metrics_environment
+      APP_VERSION: "2.0.0"
+
+  nginx:
+    ports: !override
+      - "127.0.0.1:38080:80"
+
+  prometheus:
+    image: prom/prometheus:v3.9.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${PROTOTYPE_GRAFANA_USER:?Set PROTOTYPE_GRAFANA_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${PROTOTYPE_GRAFANA_PASSWORD:?Set PROTOTYPE_GRAFANA_PASSWORD}
+    ports:
+      - "127.0.0.1:33000:3000"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+
+volumes:
+  prometheus-data:
+  grafana-data:

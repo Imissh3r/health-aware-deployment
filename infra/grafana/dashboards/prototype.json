@@ -1,0 +1,260 @@
+{
+  "uid": "prototype-observability",
+  "title": "Prototype application observability",
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "browser",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Scrape status",
+      "type": "stat",
+      "description": "Successful scrape is UP. A failed scrape is DOWN. A missing target displays No data.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prototype-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "No data",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "DOWN",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "UP",
+                  "color": "green"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prototype-prometheus"
+          },
+          "expr": "up{job=\"sample-app\"}",
+          "legendFormat": "{{slot}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Workload request rate",
+      "type": "timeseries",
+      "description": "All observed workload outcomes per second over one minute.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prototype-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "noValue": "No data",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prototype-prometheus"
+          },
+          "expr": "sum by (slot) (rate(http_requests_total{job=\"sample-app\",route=\"/api/work\"}[1m]))",
+          "legendFormat": "{{slot}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Workload HTTP 5xx rate",
+      "type": "timeseries",
+      "description": "Completed workload responses with a 5xx status per second.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prototype-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "noValue": "No data",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prototype-prometheus"
+          },
+          "expr": "sum by (slot) (rate(http_requests_total{job=\"sample-app\",route=\"/api/work\",outcome=\"5xx\"}[1m]))",
+          "legendFormat": "{{slot}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Aborted workload-request rate",
+      "type": "timeseries",
+      "description": "Prematurely closed workload requests per second.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prototype-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "noValue": "No data",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prototype-prometheus"
+          },
+          "expr": "sum by (slot) (rate(http_requests_total{job=\"sample-app\",route=\"/api/work\",outcome=\"aborted\"}[1m]))",
+          "legendFormat": "{{slot}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Completed workload p95 duration",
+      "type": "timeseries",
+      "description": "Estimated server-side p95 from histogram buckets. Check observation rate before interpreting sparse traffic.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prototype-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "No data",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prototype-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (slot, le) (rate(http_request_duration_seconds_bucket{job=\"sample-app\",route=\"/api/work\"}[1m])))",
+          "legendFormat": "{{slot}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Completed workload observation rate",
+      "type": "timeseries",
+      "description": "Completed duration observations per second. Aborts are excluded.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prototype-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "noValue": "No data",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prototype-prometheus"
+          },
+          "expr": "sum by (slot) (rate(http_request_duration_seconds_count{job=\"sample-app\",route=\"/api/work\"}[1m]))",
+          "legendFormat": "{{slot}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    }
+  ]
+}
