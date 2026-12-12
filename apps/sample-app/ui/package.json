@@ -1,0 +1,19 @@
+{
+  "name": "sample-app-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --strictPort",
+    "build": "vite build",
+    "test": "vitest run --environment jsdom"
+  },
+  "dependencies": {
+    "react": "19.2.7",
+    "react-dom": "19.2.7"
+  },
+  "devDependencies": {
+    "jsdom": "27.4.0",
+    "vite": "7.3.8",
+    "vitest": "3.2.6"
+  }
+}

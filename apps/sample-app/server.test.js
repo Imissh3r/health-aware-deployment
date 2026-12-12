@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { get } from 'node:http';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -298,4 +299,42 @@ test('enabled shutdown bounds an active application connection', async t => {
   await run.stop();
   await requestClosed;
   assert.match(run.stdout, /Closing remaining HTTP connections/);
+});
+
+test('scoped static UI preserves the API and bounded metrics', async t => {
+  const run = launch(t, { METRICS_ENABLED: 'true' });
+  const { app, metrics } = await run.ready();
+  const built = existsSync(new URL('./ui/dist/index.html', import.meta.url));
+  if (process.env.VERIFY_BUILT_UI === 'true') assert.ok(built, 'Build the frontend before this run');
+  const index = await fetch(app + '/ui/');
+  if (built) {
+    assert.equal(index.status, 200);
+    assert.match(index.headers.get('content-type'), /^text\/html/);
+    assert.equal(index.headers.get('cache-control'), 'no-cache');
+    const html = await index.text();
+    const assets = [...html.matchAll(/(?:src|href)="(\/ui\/assets\/[^"]+)"/g)].map(([, url]) => url);
+    assert.deepEqual(assets.map(url => url.split('.').at(-1)).sort(), ['css', 'js']);
+    for (const url of assets) {
+      const asset = await fetch(app + url);
+      assert.equal(asset.status, 200);
+      assert.match(asset.headers.get('content-type'), url.endsWith('.css') ? /^text\/css/ : /javascript/);
+      assert.match(asset.headers.get('cache-control'), /max-age=31536000, immutable/);
+    }
+    const redirect = await fetch(app + '/ui', { redirect: 'manual' });
+    assert.equal(redirect.status, 301);
+    assert.equal(redirect.headers.get('location'), '/ui/');
+  } else {
+    assert.equal(index.status, 404);
+    assert.equal((await fetch(app + '/ui')).status, 404);
+  }
+  assert.equal((await fetch(app + '/ui/assets/absent-unique.js')).status, 404);
+  assert.equal((await fetch(app + '/api/absent-unique')).status, 404);
+  assert.deepEqual(await (await fetch(app)).json(), {
+    message: 'Health-aware deployment sample app', version: '1.0.0'
+  });
+  const body = await scrape(metrics);
+  assert.ok(requests(body, 'other', '4xx') >= 2);
+  if (built) assert.ok(requests(body, 'other', '2xx') >= 3);
+  assert.doesNotMatch(body, /route="\/ui|absent-unique/);
+  await run.stop();
 });

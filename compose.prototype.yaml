@@ -2,7 +2,7 @@ name: health-aware-prototype
 
 services:
   app:
-    image: health-aware-prototype-app:wp1
+    image: health-aware-prototype-app:wp3
     ports: !reset []
     environment: &metrics_environment
       APP_VERSION: "1.0.0"
@@ -12,7 +12,7 @@ services:
       RESPONSE_DELAY_MS: "0"
 
   candidate:
-    image: health-aware-prototype-candidate:wp1
+    image: health-aware-prototype-candidate:wp3
     environment:
       <<: *metrics_environment
       APP_VERSION: "2.0.0"

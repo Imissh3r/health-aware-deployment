@@ -4,7 +4,7 @@ Run these commands from the root of the `prototype-integration` worktree
 using Node.js 24, Bash, OpenSSL and Docker Compose v5.7.0. The overlay uses
 Prometheus `prom/prometheus:v3.9.1`, Grafana `grafana/grafana:12.3.1`,
 and the base PostgreSQL 17 and Nginx stable Alpine images. It builds
-`health-aware-prototype-app:wp1` and `health-aware-prototype-candidate:wp1`
+`health-aware-prototype-app:wp3` and `health-aware-prototype-candidate:wp3`
 from the same accepted app source. Runtime version settings distinguish
 the stable (1.0.0) and candidate (2.0.0) services.
 

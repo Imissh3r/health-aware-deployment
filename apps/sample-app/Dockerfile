@@ -1,4 +1,12 @@
 # Use Node.js 24 on a lightweight Debian image
+FROM node:24-bookworm-slim AS ui-build
+
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci
+COPY ui/index.html ui/vite.config.js ui/main.jsx ui/App.jsx ui/styles.css ./
+RUN npm run build
+
 FROM node:24-bookworm-slim
 
 # Set the working directory inside the container
@@ -12,6 +20,7 @@ RUN npm ci --omit=dev
 
 # Copy application source code
 COPY --chown=node:node server.js db.js metrics.js ./
+COPY --from=ui-build --chown=node:node /ui/dist ./ui/dist
 
 # Set runtime environment variables
 ENV NODE_ENV=production

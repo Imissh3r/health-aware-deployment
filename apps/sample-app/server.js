@@ -1,6 +1,7 @@
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { pool } from './db.js';
 
@@ -50,6 +51,16 @@ if (metricsEnabled === 'true') {
   metrics = createMetrics();
   app.use(metrics.recordRequest);
 }
+
+const uiDirectory = fileURLToPath(new URL('./ui/dist/', import.meta.url));
+app.use('/ui', express.static(uiDirectory, {
+  setHeaders(response, path) {
+    // Vite puts generated, content-hashed assets in this directory.
+    response.setHeader('Cache-Control', path.startsWith(uiDirectory + 'assets/')
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache');
+  }
+}));
 
 // root endpoint
 app.get('/', (req, res) => {
