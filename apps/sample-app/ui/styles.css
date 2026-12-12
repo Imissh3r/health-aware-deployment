@@ -7,13 +7,13 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; }
-.shell { width: min(100% - 2rem, 52rem); margin: clamp(2rem, 7vw, 5rem) auto; }
-header { margin-bottom: 2rem; }
+.shell { width: min(100% - 2rem, 52rem); margin: clamp(1.5rem, 5vh, 4rem) auto; }
+header { margin-bottom: 1.5rem; }
 h1, h2, h3, p, dl { margin: 0; }
 h1 { font-size: clamp(2.1rem, 5vw, 3.35rem); line-height: 1.1; letter-spacing: -.04em; }
 h2 { font-size: 1.25rem; }
 h3 { font-size: 1.05rem; }
-header p, .action p { color: #415662; margin-top: .5rem; }
+header p, .counter-note { color: #415662; margin-top: .5rem; }
 .card {
   background: #fff;
   border: 1px solid #d2dde1;
@@ -23,7 +23,7 @@ header p, .action p { color: #415662; margin-top: .5rem; }
 }
 .identity { border-top: .25rem solid #20635b; }
 .identity > div { margin-top: .65rem; }
-.action { display: flex; align-items: center; justify-content: space-between; gap: 1.2rem; }
+.action, .result-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
 button {
   border: 0;
   border-radius: .55rem;
@@ -42,10 +42,27 @@ button:disabled { background: #465b60; cursor: wait; }
 .details { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .8rem 1rem; }
 dt { color: #415662; font-size: .875rem; }
 dd { margin: 0; font-weight: 650; overflow-wrap: anywhere; }
-.result { border-top: 1px solid #d2dde1; margin-top: 1.3rem; padding-top: 1.3rem; }
-.status { display: inline-block; border-radius: .4rem; margin: .65rem 0 1rem; padding: .25rem .6rem; font-weight: 650; }
+.result { border-top: 1px solid #d2dde1; margin-top: 1rem; padding-top: 1rem; }
+.result-heading { flex-wrap: wrap; }
+.status { border-radius: .4rem; padding: .25rem .6rem; font-weight: 650; }
 .success { color: #175542; background: #dbf3e7; }
 .error { color: #842b28; background: #fae8e4; }
+.response-fields { display: flex; flex-wrap: wrap; gap: .75rem 1rem; }
+.response-fields > div { flex: 1 1 auto; min-width: 0; margin-top: .75rem; }
+.version dd { color: #14564e; font-size: 1.65rem; line-height: 1.2; font-weight: 750; }
+.counters { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin-top: 1rem; }
+.counters > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .5rem;
+  flex: 1 1 16rem;
+  background: #f0f4f6;
+  border-radius: .5rem;
+  padding: .55rem .8rem;
+}
+.counters dd { font-size: 1.125rem; font-variant-numeric: tabular-nums; }
+.counter-note { font-size: .875rem; }
 details { margin-top: 1rem; }
 summary { cursor: pointer; font-weight: 650; }
 pre {
@@ -60,4 +77,6 @@ pre {
 }
 @media (max-width: 34rem) {
   .action { align-items: stretch; flex-direction: column; }
+  .response-fields > div { flex-basis: 45%; }
+  .response-fields > div:last-child { flex-basis: 100%; }
 }

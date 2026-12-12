@@ -30,12 +30,14 @@ function classify(status, data) {
   return ['error', 'Unexpected or malformed response'];
 }
 
-async function requestWorkload() {
+async function requestWorkload(onInitiated) {
   const started = performance.now();
   const signal = AbortSignal.timeout(requestTimeout);
   let response;
   try {
-    response = await fetch('/api/work', { cache: 'no-store', signal });
+    const request = fetch('/api/work', { cache: 'no-store', signal });
+    onInitiated();
+    response = await request;
     const raw = await response.text();
     const duration = performance.now() - started;
     let data;
@@ -49,15 +51,17 @@ async function requestWorkload() {
       kind, summary, duration, httpStatus: response.status,
       outcome: text(data?.status) ? data.status : undefined,
       version: text(data?.version) ? data.version : undefined,
-      number: Number.isInteger(data?.request) && data.request > 0 ? data.request : undefined,
+      counter: Number.isInteger(data?.request) && data.request > 0 ? data.request : undefined,
       body: data === undefined ? raw : JSON.stringify(data, null, 2)
     };
-  } catch {
-    return {
-      kind: 'error',
-      summary: signal.aborted ? 'Request timed out' : 'Network request failed',
-      httpStatus: response?.status
-    };
+  } catch (error) {
+    let summary = 'Network request failed';
+    if (error?.name === 'TimeoutError' || signal.reason?.name === 'TimeoutError') {
+      summary = 'Request timed out';
+    } else if (error?.name === 'AbortError' || signal.aborted) {
+      summary = 'Request aborted';
+    }
+    return { kind: 'error', summary, httpStatus: response?.status };
   }
 }
 
@@ -67,23 +71,23 @@ function WorkloadResult({ result }) {
   const details = [
     ['HTTP status', result.httpStatus],
     ['Application outcome', result.outcome],
-    ['Request number', result.number],
-    ['Workload version', result.version],
-    ['Browser duration', result.duration === undefined ? undefined : `${result.duration.toFixed(1)} ms`]
+    ['Browser-observed request duration', result.duration === undefined ? undefined : `${result.duration.toFixed(1)} ms`]
   ];
 
   return (
     <div className="result">
-      <h3>Last workload response</h3>
-      <p className={`status ${result.kind}`} role="status">{result.summary}</p>
-      <dl className="details">
+      <div className="result-heading">
+        <h3>Last workload result</h3>
+        <p className={`status ${result.kind}`} role="status">{result.summary}</p>
+      </div>
+      <dl className="response-fields">
+        {result.version !== undefined && (
+          <div className="version"><dt>Workload version</dt><dd>{result.version}</dd></div>
+        )}
         {details.filter(([, value]) => value !== undefined).map(([label, value]) => (
           <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
         ))}
       </dl>
-      {result.body !== undefined && (
-        <details open><summary>Response body</summary><pre>{result.body || '(empty)'}</pre></details>
-      )}
     </div>
   );
 }
@@ -91,6 +95,7 @@ function WorkloadResult({ result }) {
 export function App() {
   const [metadata, setMetadata] = useState(null);
   const [pending, setPending] = useState(false);
+  const [browserRequests, setBrowserRequests] = useState(0);
   const [result, setResult] = useState(null);
   const busy = useRef(false);
   const metadataRequest = useRef(0);
@@ -110,8 +115,10 @@ export function App() {
     if (busy.current) return;
     busy.current = true;
     setPending(true);
+    setResult(null);
     try {
-      setResult(await requestWorkload());
+      const response = await requestWorkload(() => setBrowserRequests(count => count + 1));
+      setResult(response);
       await refreshMetadata();
     } finally {
       busy.current = false;
@@ -123,7 +130,7 @@ export function App() {
     <main className="shell">
       <header>
         <h1>Workload check</h1>
-        <p>Send one request through the current application route and inspect its response.</p>
+        <p>Run a database-backed workload to see which application version handles the request.</p>
       </header>
 
       <section className="card identity" aria-labelledby="identity">
@@ -140,15 +147,27 @@ export function App() {
 
       <section className="card" aria-labelledby="workload">
         <div className="action">
-          <div>
-            <h2 id="workload">Application workload</h2>
-            <p>Runs a database-backed operation and reports the version that handled it.</p>
-          </div>
+          <h2 id="workload">Application workload</h2>
           <button type="button" onClick={runWorkload} disabled={pending}>
             {pending ? 'Running workload…' : 'Run workload'}
           </button>
         </div>
         <WorkloadResult result={result} />
+        <dl className="counters" aria-live="polite">
+          <div><dt>Browser requests initiated</dt><dd>{browserRequests}</dd></div>
+          {result?.counter !== undefined && (
+            <div><dt>Application workload counter</dt><dd>{result.counter}</dd></div>
+          )}
+        </dl>
+        <p className="counter-note">
+          This page counts workload attempts, even if they never reach the server.
+          Each application instance counts all workload requests it handles, including
+          deployment validation and recovery monitoring. Its counter can advance between
+          clicks, change when routing switches instances and reset when the process restarts.
+        </p>
+        {result?.body !== undefined && (
+          <details open><summary>Response body</summary><pre>{result.body || '(empty)'}</pre></details>
+        )}
       </section>
     </main>
   );
