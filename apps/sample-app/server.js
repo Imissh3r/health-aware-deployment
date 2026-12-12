@@ -1,4 +1,6 @@
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
+import { createServer } from 'node:http';
 import express from 'express';
 import { pool } from './db.js';
 
@@ -28,6 +30,26 @@ const RESPONSE_DELAY_MS =
   readNonNegativeInt('RESPONSE_DELAY_MS');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const metricsEnabled = process.env.METRICS_ENABLED ?? 'false';
+const metricsPort = process.env.METRICS_PORT ?? '9464';
+
+if (metricsEnabled !== 'true' && metricsEnabled !== 'false') {
+  console.error('METRICS_ENABLED must be true or false');
+  process.exit(1);
+}
+if (metricsEnabled === 'true' &&
+    (!/^[1-9][0-9]*$/.test(metricsPort) || Number(metricsPort) > 65535)) {
+  console.error('METRICS_PORT must be an integer from 1 to 65535');
+  process.exit(1);
+}
+
+let metrics;
+if (metricsEnabled === 'true') {
+  const { createMetrics } = await import('./metrics.js');
+  metrics = createMetrics();
+  app.use(metrics.recordRequest);
+}
 
 // root endpoint
 app.get('/', (req, res) => {
@@ -105,41 +127,72 @@ app.get('/api/work', async (req, res) => {
 
 });
 
-const server = app.listen(PORT, () => {
-  console.log(`App version ${VERSION} listening on port ${PORT}`);
-});
+const startupMessage = () => console.log(`App version ${VERSION} listening on port ${PORT}`);
+const server = metrics ? createServer(app) : app.listen(PORT, startupMessage);
+const listeners = [server];
+if (metrics) listeners.push(metrics.listener);
 
-function shutdown(signal) {
-  console.log(`${signal} received, shutting down`);
+let stopping = false;
+const startupAbort = metrics ? new AbortController() : undefined;
 
-  server.close(async () => {
-    console.log('HTTP server closed');
+async function shutdown(reason, exitCode = 0) {
+  if (stopping) return;
+  stopping = true;
+  startupAbort?.abort();
+  console.log(`${reason}, shutting down`);
 
-    try {
-      await pool.end();
-      console.log('PostgreSQL connection pool closed');
-      process.exit(0);
-    } catch (error) {
-      console.error('Failed to close PostgreSQL pool:', error.message);
-      process.exit(1);
-    }
-  });
+  // Close listeners before draining connections or closing the shared pool.
+  const closed = listeners.map(listener => new Promise(resolve => {
+    listener.close(() => resolve());
+    listener.closeIdleConnections();
+  }));
 
-  // Close idle connections immediately.
-  server.closeIdleConnections();
-
-  // Force-close remaining connections after 1 second.
   setTimeout(() => {
     console.log('Closing remaining HTTP connections...');
-    server.closeAllConnections();
+    for (const listener of listeners) listener.closeAllConnections();
   }, 1000).unref();
 
-  // Final safety net.
   setTimeout(() => {
     console.error('Forced shutdown after timeout');
     process.exit(1);
   }, 3000).unref();
+
+  await Promise.all(closed);
+  console.log('HTTP listeners closed');
+
+  try {
+    await pool.end();
+    console.log('PostgreSQL connection pool closed');
+    process.exit(exitCode);
+  } catch (error) {
+    console.error('Failed to close PostgreSQL pool:', error.message);
+    process.exit(1);
+  }
 }
 
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM received'));
+process.on('SIGINT', () => shutdown('SIGINT received'));
+
+if (metrics) {
+  function listenerError(label, error) {
+    console.error(`${label} failed: ${error.message}`);
+    return shutdown('HTTP listener failure', 1);
+  }
+
+  const endpoints = [
+    [metrics.listener, Number(metricsPort), `Metrics HTTP listener (METRICS_PORT=${metricsPort})`],
+    [server, PORT, `Application HTTP listener (PORT=${PORT})`]
+  ];
+  for (const [listener, port, label] of endpoints) {
+    if (stopping) break;
+    listener.on('error', error => listenerError(label, error));
+    try {
+      listener.listen(port);
+      await once(listener, 'listening', { signal: startupAbort.signal });
+    } catch (error) {
+      if (!stopping) await listenerError(label, error);
+      break;
+    }
+  }
+  if (!stopping) startupMessage();
+}
