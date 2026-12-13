@@ -1,6 +1,16 @@
 # Deployment Controller Design
 
-## First slice: candidate validation
+The [final guide](final-prototype.md) distinguishes the controller-enabled
+WP4B demonstration at `3fb94ad` from the static refined environment at
+`dd3a6ab`. These commands require a controller-managed Nginx directory,
+a shared Compose environment and one routing operator. Set
+`DEPLOYMENT_PROXY_URL` explicitly to the selected proxy's workload URL.
+The fallback uses port 8080. Prometheus and Grafana observe traffic.
+Controller decisions come from direct and routed HTTP probes.
+
+## Candidate validation
+
+Run `node tools/controller/validate.mjs` for a standalone decision.
 
 The host CLI probes the running `candidate` service from inside the Compose network.
 It uses the Node runtime in `app` to reach `http://candidate:3000`. An operator
@@ -10,7 +20,8 @@ The CLI checks `/health` and `/ready`, then makes five sequential `/api/work`
 requests. A passing candidate returns HTTP 200 and version `2.0.0` on every
 workload response. Each probe has its own timeout. The starting settings are a
 1,500 ms timeout and a maximum workload latency of 1,000 ms per successful
-response. Both settings are configurable and provisional.
+response. The standalone validator accepts `--timeout-ms` and `--max-latency-ms`.
+Promotion invokes the validator with its defaults.
 
 Workload error rate is failed attempts divided by attempts. HTTP failures,
 connection failures, and timeouts count as failed workload attempts. Version
@@ -26,13 +37,13 @@ requests gives an undefined error rate, recorded as JSON `null`.
 
 Each invocation emits a JSON event with its decision, reason, timestamps, and
 available probe results. Redirect stdout to save the event for a test run.
-The active Nginx configuration stays at `app` during this slice.
+Standalone validation leaves the active Nginx configuration unchanged.
 
 Acceptance checks use a healthy candidate and then a candidate configured to
 return HTTP 500 on every workload request. They verify the logged decision and
 fresh responses from version `1.0.0` at the proxy in both cases.
 
-## Later slices
+## Routing and comparison
 
 Promotion and rollback use the verified Nginx switch. Validate the configuration,
 reload it, and confirm the expected version and successful responses through
@@ -40,14 +51,14 @@ the proxy. If promotion verification fails after a switch, attempt to restore
 the previously verified upstream and verify the result. Record the promotion
 failure separately from the recovery outcome.
 
-The conventional baseline shares the app, Nginx switch, post-promotion monitoring
-signal, and Experiment Driver endpoint. Its operator response delay is measured
-from the same detection event used for automated recovery. A zero-delay case
-measures the best-case baseline. Candidate rejection before a switch and rollback
-after a switch are separate scenarios. Post-promotion failure trials will use an
-in-place fault trigger so they can isolate degradation from container restart.
+The [conventional controller](../tools/controller/conventional-release.mjs)
+checks liveness and readiness, then switches without a workload gate.
+In the later study the fault runner consumed an external alert and scheduled
+a scripted restoration. The health-aware monitor confirms its own detection
+under lock. The earlier [Frozen V1 study](formal-paired-trial-protocol.md)
+used the monitor's operator-delay mode for a different comparison.
 
-## Second slice: verified promotion
+## Verified promotion
 
 Run `node tools/controller/promote.mjs` from the host with the routing stack
 running. Save stdout to retain the promotion event. The command expects the
@@ -71,34 +82,32 @@ responses identify version `1.0.0`. Other recovery results are `RECOVERY_FAILED`
 The CLI exits 1 on promotion failure even when recovery succeeds. Validation
 rejection and inconclusive decisions retain exit codes 2 and 3.
 
-The implementation assumes one routing operator. A completed promotion leaves
-the candidate active. The manual switch-back is available for resetting the
-smoke test, and runtime rollback after a verified promotion is a later slice.
+A successful promotion leaves the candidate active. Attach the monitor
+immediately using the deployment ID from the promotion event. Confirm healthy
+observations and sole ownership before any post-promotion fault.
 
-## Third slice: in-place fault after promotion
+## Candidate-only workload fault
 
-Use verified promotion to bring a healthy `candidate` (`2.0.0`) onto the
-Nginx route. The candidate service explicitly opts into a fault flag in its
-container-local filesystem. The operator sets and clears the flag using
-`docker compose exec` on `candidate`. With the flag set, candidate
-`/api/work` returns HTTP 500 with its version. The flag affects only the
-candidate workload endpoint.
+In an authorized isolated test, the candidate checks a container-local
+file on each workload request. To introduce the controlled HTTP 500 fault
+use `docker compose exec -T candidate touch /tmp/health-aware-workload-fault`.
+Liveness and database readiness can still pass.
 
-| Check | Expected response |
-|---|---|
-| Through Nginx before setting the flag | HTTP 200, version `2.0.0` |
-| Through Nginx after setting the flag | HTTP 500, version `2.0.0` |
-| Direct stable request while the flag is set | HTTP 200, version `1.0.0` |
-| Through Nginx after clearing the flag | HTTP 200, version `2.0.0` |
+- **Before promotion**, require workload rejection, stable routing and
+  settled ownership. Check the reason in the validation event.
+- **After promotion**, keep the monitor active and capture the qualifying
+  failures, locked confirmation and verified recovery for the same ID.
+  Do not edit the live route to simulate recovery.
 
-Record the candidate container ID and start time before setting the flag
-and after clearing it. Both values must match. Reset the test stack to the
-stable route using the verified manual switch-back.
+Once the decision and routing evidence are secure, clear the marker with
+`docker compose exec -T candidate rm -f /tmp/health-aware-workload-fault`.
+Verify unchanged container identity, direct candidate success and stable
+routed responses. Clearing the marker does not promote the candidate.
 
 ## Runtime monitoring and ownership
 
 Run `node tools/controller/monitor.mjs <deployment-id>` after promotion.
-The monitor probes `/api/work` through Nginx once per second. Three
+The monitor targets one `/api/work` probe per second through Nginx. Three
 consecutive HTTP 500 responses containing the candidate version from the
 manifest (currently `2.0.0`) trigger an ownership check. Any other result
 breaks the streak. Each request, including its response body, has a
@@ -158,10 +167,7 @@ test, reload, verification and finalization sequence. It exits 1 with
 or the config conflicts with both snapshots. Ordinary monitoring surfaces
 unresolved rollback for operator action.
 
-The conventional baseline will use the same fault, probe schedule and
-detection rule, with its operator delay measured from detection.
-The Experiment Driver independently records client-visible responses
-through Nginx.
+The experiment driver records client-visible responses independently.
 
 ## Deployment handoff
 
@@ -173,7 +179,7 @@ config mode, state, and timestamps. The local records outlive the
 promotion process and are ignored by Git.
 
 Promotion holds the shared `routing.lock` using Linux `flock`. The same
-lock will guard rollback. The shared `active-deployment.json` has either
+lock guards rollback. The shared `active-deployment.json` has either
 an active deployment ID, a pending deployment ID, or two null IDs.
 After validation passes, publish the pending ID and mark the manifest
 `PROMOTION_IN_PROGRESS` before writing the candidate config. After
@@ -190,7 +196,6 @@ Record `PROMOTION_INTERRUPTED` and clear the pending marker after
 reconciliation. A config conflict or failed recovery leaves the pending
 marker in place for investigation.
 
-Keep routing changes under one operator during the smoke test. A manual
-reset switches Nginx back to stable outside the controller. The saved
-deployment then serves as historical evidence, and the next promotion
-checks the stable route in its preflight.
+Keep snapshots, manifests and the routing record together. A manual file
+replacement can leave stale ownership and invalidate the monitor's checks.
+Preserve any unresolved state for explicit operator review.

@@ -1,152 +1,108 @@
 # Health-Aware Deployment and Recovery for Containerized Web Applications
 
-M.Tech dissertation project.
+An M.Tech dissertation project on deciding when to route traffic to a new
+application version and when to restore its predecessor.
 
-## Research area
+A process can respond to a liveness probe and reach its database while its
+workload returns HTTP 500. This project tests the candidate's workload before
+switching Nginx, then monitors requests through the same proxy clients use.
+The controller verifies the serving version after each traffic switch.
 
-Introduction to DevOps
+## System architecture
 
-## Overview
+```mermaid
+flowchart LR
+    Browser["Browser or experiment driver"] --> Proxy["Nginx"]
+    Proxy -->|stable route| Stable["Express 1.0.0"]
+    Proxy -->|candidate route| Candidate["Express 2.0.0"]
+    Stable --> DB["PostgreSQL"]
+    Candidate --> DB
+    Controller["Host controller"] -->|validate via app| Candidate
+    Controller -->|configure and probe| Proxy
+    Prom["Prometheus"] -->|scrape| Stable
+    Prom -->|scrape| Candidate
+    Graf["Grafana"] -->|query| Prom
+```
 
-This project aims to design and evaluate a health-aware deployment and recovery
-workflow for containerized web applications.
+The stable service remains available during promotion. A supervised monitor checks for consecutive failures from
+the promoted version, confirms ownership under a lock and restores the saved
+route. Prometheus and Grafana expose what happened. The controller uses its
+own probes for decisions. Only one of the two proxy routes is active.
 
-The proposed workflow will deploy new application versions as candidates while
-keeping the previous healthy version available. Candidates will be evaluated
-using application health endpoints and runtime metrics before receiving
-production traffic.
+## Try the application
 
-Unhealthy candidates will be rejected, while healthy candidates can be promoted.
-After promotion, the system will continue monitoring application health and
-initiate rollback if the active version degrades. Recovery will be verified
-through the traffic-routing layer.
+For a local source build, use a fresh checkout, Bash, Docker Engine with
+Compose and an unused loopback port 3000. Use a clean shell without inherited
+Compose, application or database overrides. Check that the example project name is unused.
+From the repository root, create a private file once, then edit the database
+values in it. Use a unique local password and keep the file out of Git.
 
-The proposed workflow will be experimentally evaluated against a conventional
-deployment baseline under controlled failure scenarios.
+```bash
+(umask 077 && set -C && cat .env.example > .env)
+```
 
-## Current status
+Stop if the file already exists. After editing it, start the two-service example.
 
-Work in progress. The following components have been implemented:
+```bash
+docker compose -p health-aware-quickstart -f compose.yaml config --quiet
+docker compose -p health-aware-quickstart -f compose.yaml up -d --build --wait db app
+```
 
-- Sample Express application (Node.js 24) with version, liveness and readiness
-  endpoints
-- Workload endpoint supporting deterministic HTTP error injection and
-  configurable response delay
-- Dockerized application with a health check, non-root execution and bounded
-  graceful shutdown
-- PostgreSQL 17 configured through Docker Compose with persistent storage
-- PostgreSQL connection pooling with error handling and connection/query
-  timeouts
-- Database-aware readiness: `/ready` returns HTTP 503 when PostgreSQL is
-  unavailable, while `/health` stays independent of database availability
+Open [Workload check](http://127.0.0.1:3000/ui/) and select **Run workload**.
+To check database readiness, open [/ready](http://127.0.0.1:3000/ready).
+Compare the workload version and counter with the response body. The browser
+counts attempts on this page. The application counts requests from all
+sources handled by its process.
 
-These behaviours have been checked manually through functional tests covering database outages and recovery, readiness timeout behaviour, idle-connection error handling and graceful shutdown. There is no automated test suite yet.
+This example uses the base Compose file and a local build. For the six-service
+system, authenticated image, ports and safety checks, see the
+[final prototype guide](docs/final-prototype.md).
 
-Not yet implemented: experiment driver, Nginx traffic routing, conventional
-baseline workflow, Prometheus/Grafana monitoring, health-aware deployment
-controller, CI/CD pipeline, dashboard and the formal comparative experiments.
+Stop the example and retain its containers and database volume.
 
-**No formal comparative experimental results are available yet.**
+```bash
+docker compose -p health-aware-quickstart -f compose.yaml stop app db
+```
 
-## Application endpoints
+## Code and tools
 
-| Endpoint | Purpose |
+| Location | Responsibility |
 |---|---|
-| `GET /` | Application information and version |
-| `GET /health` | Liveness: the process is running and responding |
-| `GET /ready` | Readiness: runs `SELECT 1` against PostgreSQL; 200 on success, 503 on failure |
-| `GET /api/work` | Workload endpoint; the only endpoint affected by fault injection |
+| [Application](apps/sample-app/) | JavaScript, Node.js 24.24.0, Express 5.3.0, PostgreSQL client and request metrics |
+| [Frontend](apps/sample-app/ui/) | React 19.3.1, JSX and Vite 8.4.2 |
+| [Compose](compose.prototype.yaml) and [infrastructure](infra/) | PostgreSQL 17.12, Nginx 1.30.9, Prometheus 3.13.7 and Grafana 13.4.0 in the integrated prototype |
+| [Controllers](tools/controller/) | Validation, promotion, ownership, recovery and conventional release |
+| [Driver](tools/driver/) and [experiment tools](tools/experiments/) | Fixed-rate client, scenario runners, evidence checks and paired analysis |
+| [Workflows](.github/workflows/) | Hosted validation, smoke tests and delivery to GitHub Container Registry |
 
-## Configuration
+The [test instructions](docs/final-prototype.md#automated-tests) cover the
+backend, frontend, combined build, driver and controllers. The
+[delivery workflow](.github/workflows/prototype-delivery.yaml) publishes
+the smoke-tested image only on trusted manual dispatch. Deployment is
+initiated locally. A push to `main` triggers neither validation nor publication.
 
-### Application settings
+## Comparative evaluation
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `APP_VERSION` | `1.0.0` | Version identifier reported by the app |
-| `PORT` | `3000` | HTTP listening port |
-| `ERROR_EVERY_N_REQUESTS` | `0` (disabled) | Return HTTP 500 for every Nth `/api/work` request |
-| `RESPONSE_DELAY_MS` | `0` (disabled) | Add a fixed delay (ms) to each `/api/work` request |
+The closed single-host study compared health-aware and conventional workflows
+for healthy releases, faulty candidates and post-rollout degradation. Of 24
+planned pairs, 22 were authenticated for descriptive comparison. Two healthy
+release pairs had historical provenance shortfalls. The fault scenarios used
+controlled workload HTTP 500 responses and a scripted delay before conventional
+restoration. The findings apply to the tested conditions and do not estimate
+human response time or establish production guarantees.
 
-The two fault-injection variables must be non-negative integers; invalid values
-make the application exit at startup.
+See the [study scope and evidence boundaries](docs/final-prototype.md#research-evidence),
+[collection methodology](docs/workflow-comparison-collection.md) and
+[analysis rules](docs/workflow-comparison-analysis.md). Private trial records
+and database contents stay outside the repository.
 
-Both fault-injection variables are passed through Docker Compose and default to
-`0` (disabled). They can be configured through environment variables for local
-testing.
+## Demonstration record
 
-### Database settings
-
-Database credentials are set in `.env`:
-
-- `POSTGRES_USER`
-- `POSTGRES_PASSWORD`
-- `POSTGRES_DB`
-
-Docker Compose passes the matching connection settings to the application,
-which reaches PostgreSQL through the internal Compose service name `db`.
-Connections are managed through the `pg` connection pool.
-
-## Running locally
-
-Prerequisites: Docker Engine and Docker Compose.
-
-From the repository root:
-
-```
-cp .env.example .env
-```
-
-Edit `.env` and replace the placeholder password with a throwaway local
-password. Then validate the configuration and start the services:
-
-```
-docker compose config --quiet
-docker compose up -d --build
-docker compose ps
-```
-
-Verify the application:
-
-```
-curl http://localhost:3000/
-curl http://localhost:3000/health
-curl http://localhost:3000/ready
-curl http://localhost:3000/api/work
-```
-
-The application is published on `127.0.0.1:3000` only. PostgreSQL is reachable
-only on the internal Compose network.
-
-Stop the services (the PostgreSQL volume is kept):
-
-```
-docker compose down
-```
-
-> **Security note:** `.env` contains local credentials, is ignored by Git, and
-> must never be committed.
-
-## Repository layout
-
-```
-apps/
-  sample-app/     Express API, database connection pool and Dockerfile
-compose.yaml      Docker Compose services for the app and PostgreSQL
-.env.example      Example local database configuration
-```
-
-Further components will be added as development progresses.
-
-## Planned evaluation
-
-The planned evaluation will compare conventional deployment and recovery with
-the proposed health-aware workflow, using controlled workloads and failure
-scenarios.
-
-Planned measurements: failure detection time, recovery time, service downtime,
-failed requests, recovery success and deployment overhead. Response latency will
-also be recorded as a supporting measure.
-
-Formal experiments will be run after the core deployment and recovery
-components have been implemented.
+- [Controller behaviour](docs/controller-design.md) was demonstrated at
+  `3fb94ad` through rejection, healthy promotion and automatic rollback.
+- The [refined UI](docs/prototype-frontend.md) and
+  [observability stack](docs/prototype-observability.md) were checked at
+  `dd3a6ab` with a static stable route. That setup cannot exercise route changes.
+- [Modernization and delivery](docs/prototype-modernization.md) records the
+  selected versions and preservation decisions. The
+  [earlier CI/CD demo](docs/ci-cd-integration.md) is a separate milestone.

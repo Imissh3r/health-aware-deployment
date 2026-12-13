@@ -1,51 +1,59 @@
-# Prototype workload interface
+# Workload interface
 
-Use Node.js 24.24.0 LTS. The frontend pins React and React DOM 19.3.1, Vite 8.4.2, and
-the DOM test tools in its package manifest and lockfile. From the worktree root:
+The refined JavaScript and JSX interface at `dd3a6ab` is served under
+`/ui/`. Use the [final guide](final-prototype.md) to select the environment
+and run the frontend tests and build. Express can serve the API without
+built assets. In that case the UI returns 404. For development, run
+`npm run dev` from `apps/sample-app/ui` after installing dependencies.
+The [Vite configuration](../apps/sample-app/ui/vite.config.js) uses
+`http://127.0.0.1:5173/ui/` and proxies metadata and workload requests
+to Nginx on port 38080. The static refined environment used port 38180.
 
-```bash
-cd apps/sample-app/ui
-npm ci
-npm test
-npm run build
-```
+## Reading the page
 
-For local development, start the prototype with the observability runbook,
-then run `npm run dev` here and open `http://127.0.0.1:5173/ui/`. The Vite
-dev server forwards the metadata and workload calls to the loopback Nginx
-listener. The combined image builds the frontend with Vite in a separate
-stage and copies only its generated output into the Node.js runtime image.
-When running Express from a checkout with no frontend build, backend APIs
-remain available and the UI path returns HTTP 404.
+- **Observed metadata version** comes from `GET /` on page load and after
+  a workload attempt. A route can change between responses.
+- **Workload version** comes from the latest `GET /api/work` response.
+  The page clears the previous result on submission and never substitutes
+  the metadata version for a missing workload version.
+- **Browser requests initiated** starts at zero on each page load. It advances
+  once when an accepted submission initiates fetch, including attempts that
+  fail, time out or abort. Metadata calls and overlapping clicks do not count.
+  It survives a version switch within the page. Initiation alone cannot
+  establish server receipt.
+- **Application workload counter** displays a positive integer returned in
+  `request`. Each process increments its own counter on entering the workload
+  handler, including failed workloads, deployment checks and monitor probes.
+  The value can jump between clicks, change on a route switch or reset on
+  process restart. It is neither a unique request ID nor a browser total.
 
-## Manual browser check
+[App.jsx](../apps/sample-app/ui/App.jsx) guards against overlapping work
+through the metadata refresh. The browser bypasses caching for both API
+calls. Browser-observed duration spans fetch initiation through reading the
+body, before JSON parsing. It includes network and proxy time. Server-side
+histograms and experiment-driver measurements have separate boundaries.
 
-After starting the isolated project, open `http://127.0.0.1:38080/ui/`.
-Check that the application name and metadata version 1.0.0 appear.
-Click **Run workload** once. Confirm the pending state and that the final
-result shows HTTP 200, outcome, request number, workload version, browser
-duration, and a readable JSON body. Click again and confirm numbering
-advances. Reload with the browser cache enabled and then with it disabled.
-Use responsive mode at a narrow viewport, tab to the button, and confirm
-that the content remains usable and the browser console has no errors.
-Check Grafana at `http://127.0.0.1:33000/d/prototype-observability` if needed.
+A valid success, simulated HTTP 500 and database HTTP 503 have distinct
+messages. The page distinguishes malformed responses, network failures,
+eight-second timeouts and aborts. It omits unavailable fields, retains a
+received HTTP status when available, and displays JSON formatted for reading
+or non-JSON body text. The timeout applies separately to each fetch.
 
-Metadata comes from `GET /` on load and after a workload attempt.
-`GET /api/work` is requested only on a button click, with caching bypassed
-and one in-flight operation at a time. Workload and metadata versions
-describe independent responses. The UI distinguishes 200, structured 500,
-database 503, malformed responses, network failures, and an eight-second
-timeout. The body is shown as text. Fields that were not received are
-omitted.
+## Browser checklist
 
-Browser duration uses the monotonic performance clock from before fetch
-until the body is read. It includes browser and network time through
-Nginx and differs from the Prometheus application-side response histogram
-and the closed experiment's client measurements.
+1. Open the UI with a cold cache. Check HTML, CSS and JavaScript, a zero
+   browser count, the counter explanation and a clear console.
+2. Use Tab and Enter, then the button. Check one workload per accepted action,
+   fresh metadata, HTTP status, outcome, prominent workload version, duration
+   and response body. Compare the returned counter with the displayed value.
+3. Check a narrow viewport and keyboard access to the response. Reload with
+   caching enabled. HTML revalidates and may return 304. Hashed assets can
+   be reused for one year. Reload resets the browser counter.
+4. Optionally simulate Offline only in the test tab. Check the counted attempt
+   and network error, restore connectivity immediately and verify success.
+   This exercises browser transport handling without a server fault.
 
-The HTML revalidates on navigation and Vite's content-hashed assets are
-cacheable for one year. Both WP3 slots serve the same frontend build.
-During a switch between different builds, an already loaded page can
-request hashes the new slot does not have. WP4 must verify cold and warm
-loads and workload interactions before promotion, after promotion, and
-after rollback under the actual delivered configuration.
+The refined verification used the same image and matching HTML, JS and CSS
+in both slots. Windows browser checks covered the stable route. For any new
+pair of builds, check every referenced asset against both slots and the
+proxy before switching traffic. A cached page may still request older hashes.

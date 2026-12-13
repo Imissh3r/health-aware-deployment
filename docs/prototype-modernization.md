@@ -1,5 +1,9 @@
 # Prototype modernization and delivery
 
+This is the historical WP4A selection and migration record at `3fb94ad`.
+Use the [final guide](final-prototype.md) for current setup. The release
+comparisons below reflect the selection date.
+
 Selections were checked on 12 December 2026. The application uses exact
 direct pins and locked installations. Use `nvm install` and `nvm use` in
 the worktree to select the same Node.js version as the image and workflow.
@@ -10,8 +14,8 @@ the worktree to select the same Node.js version as the image and workflow.
 | npm | Local 11.19.1, image 11.21.3 | 12.2.3 | 11.21.3 bundled with selected Node LTS, matches local, image and CI |
 | React and React DOM | 19.2.7 | 19.3.1 | 19.3.1 together, meets React DOM peer |
 | Vite | 7.3.8 | 8.4.2 | 8.4.2, Node 24 meets engine and current Vitest peer |
-| Vitest | 3.2.6 | 5.1.2 | 5.1.2, supports Vite 8 and jsdom; development only |
-| jsdom | 27.4.0 | 31.2.0 | 31.2.0, Node 24.24 meets minimum 24.15; development only |
+| Vitest | 3.2.6 | 5.1.2 | 5.1.2, supports Vite 8 and jsdom (development only) |
+| jsdom | 27.4.0 | 31.2.0 | 31.2.0, Node 24.24 meets minimum 24.15 (development only) |
 | Express, pg | 5.3.0, 8.23.1 | 5.3.0, 8.23.1 | Same versions, now exact manifest pins |
 | Prometheus JS client | 0.16.1 | 0.16.1 | Same version, supports Node 24 |
 | Prometheus | 3.9.1 | 3.17.0, 3.13.7 on LTS | 3.13.7 LTS through July 2027, existing v3 TSDB and retention configuration |
@@ -54,8 +58,8 @@ container security.
 
 ## Persistent data
 
-The existing project keeps its private credentials. Stop it using the
-[observability runbook](prototype-observability.md) before taking backups.
+The original project is stopped. Preserve its credentials, images and
+volumes. Use only stopped sources for the recorded backup procedure.
 The original project volumes end in `db-data`, `prometheus-data` and
 `grafana-data`. The new configuration uses separate volumes with an
 additional `-wp4a` suffix. Do not change the old image tags or point older
@@ -67,83 +71,36 @@ restored volume inventories, file hashes and archived metadata were compared.
 Backups are kept outside Git with directory mode 0700 and file mode 0600.
 The review archive contains only checksums and sanitized backup records.
 
-To restore, use an empty project-scoped volume. Verify the chosen archive
-against the recorded SHA-256 and run `gzip -t` before extracting. For example,
-after setting `archive` to the verified private Prometheus tarball:
+The archived recovery procedure used a retained PostgreSQL helper with
+GNU tar, numeric owners, permissions, ACLs and extended attributes. Verify
+the archive digest and gzip integrity before restoring to an empty, separate
+volume. Compare the restored tree with the source and mount sources read-only.
+Copy the entire Grafana data directory. Keep old data with its matching
+software versions and preserve original image identities.
 
-```bash
-set -o pipefail
-volume=health-aware-prototype_prometheus-data-restore
-if docker volume inspect "$volume" >/dev/null 2>&1; then
-  echo "Restore destination already exists" >&2
-  exit 1
-fi
-docker volume create --label com.docker.compose.project=health-aware-prototype \
-  --label com.docker.compose.volume=prometheus-data-restore "$volume"
-helper=postgres@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f
-gzip -dc "$archive" | docker run --rm --pull never --network none -i --user 0 \
-  --entrypoint tar --mount "type=volume,src=$volume,dst=/data" "$helper" \
-  -C /data --numeric-owner --same-owner --same-permissions --acls --xattrs -xpf -
-gzip -dc "$archive" | docker run --rm --pull never --network none -i --user 0 \
-  --entrypoint tar --mount "type=volume,src=$volume,dst=/data,readonly" "$helper" \
-  -C /data --numeric-owner --acls --xattrs -df -
-```
+The WP3 fallback used the overlay from `b0b677e` with the original volumes
+and retained WP3 tags. Those backups predate subsequent observations.
+The WP4B stack instead used the migrated volumes and a locally built
+stable `:wp4a` image with a digest-pinned candidate. The refined functional
+project had independent writable stores. It used three verified
+copies of the migrated data.
 
-For a technology rollback, stop the current stack. With the existing
-prototype environment exports from the observability runbook, use the
-accepted WP3 overlay and original volumes:
+## Accepted delivery
 
-```bash
-previous=$(mktemp /tmp/prototype-wp3.XXXXXXXX.yaml)
-git show b0b677e979b83701c63271891ef603f80cccffbf:compose.prototype.yaml > "$previous"
-export COMPOSE_FILE="$PWD/compose.yaml:$previous"
-docker compose config --quiet
-docker compose config --images
-docker compose up -d --no-build --pull never --wait --wait-timeout 120
-```
+The [prototype workflow](../.github/workflows/prototype-delivery.yaml)
+validates a combined image against real PostgreSQL, UI assets and metrics.
+Trusted manual dispatch packages that image with checksums and its Docker
+identity. The package-writing job loads and verifies the saved image before
+publishing it. Artifact retention is three days. Keep authenticated receipts
+privately beyond that window.
 
-This uses the retained :wp3 app tags, PostgreSQL 17.11 and Nginx 1.30.6
-under their prior local tags, Prometheus 3.9.1, and Grafana 12.3.1. Compare
-local image IDs with the preservation record before using those tags. If
-recovering from backups instead of originals, use the WP3 configuration
-with a final local override mapping each volume to its clean restored
-copy. The backup represents the pre-modernization state and excludes
-observations collected after it.
+| Milestone | Source | Delivery run |
+|---|---|---|
+| Integrated controller demonstrations | `3fb94ad` | [48972844692](https://github.com/Imissh3r/health-aware-deployment/actions/runs/48972844692) |
+| Refined presentation | `dd3a6ab` | [49015845976](https://github.com/Imissh3r/health-aware-deployment/actions/runs/49015845976) |
 
-## Candidate delivery in WP4B
-
-The separate workflow validates PRs and branch pushes with read-only
-permissions. A maintainer dispatch from protected `prototype-integration`
-in the source repository is required to publish. Configure the branch
-protection and make the workflow available for dispatch through the
-repository's default branch or GitHub-supported release procedure.
-The publication job receives only package-write permission, loads the
-saved image from the validation run, and checks its hash, image ID and
-OCI revision before tagging and publishing. It uses the same image
-tested with real PostgreSQL, UI assets, and metrics. The run summary
-records the commit and registry digest. See the [GitHub guidance for
-action pinning](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions).
-
-After authorized publication, set `PROTOTYPE_CANDIDATE_DIGEST` to the
-real `sha256:<64 lowercase hex digits>` from that run. The SHA in the
-image tag identifies source; the registry digest identifies the artifact.
-With the normal prototype exports already loaded:
-
-```bash
-[[ "$PROTOTYPE_CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
-export PROTOTYPE_CANDIDATE_DIGEST
-export COMPOSE_FILE="$PWD/compose.yaml:$PWD/compose.prototype.yaml:$PWD/compose.prototype-delivery.yaml"
-docker compose config --quiet
-docker compose config --images
-docker compose pull candidate
-docker compose build app
-docker compose up -d --no-build --pull never --wait --wait-timeout 120
-```
-
-Confirm the running candidate reference, image identity and OCI revision
-against the publication run. The overlay removes the candidate build and
-keeps the existing versions, ports, profiles and volumes. WP4B owns the
-push, hosted run, publication and full promotion/automatic recovery
-demonstration. Verify cold and warm UI loads before and after both
-traffic switches and inspect Grafana during that demonstration. See the
-[frontend runbook](prototype-frontend.md) for manual checks.
+The [final image record](final-prototype.md#delivery-and-branch-roles)
+separates the source commit, registry digest and configuration digest.
+The delivery overlay sets only the candidate image. Rebuilding the stable
+service under the original project could overwrite a retained tag. Follow
+the isolated two-slot requirements in the final guide instead.

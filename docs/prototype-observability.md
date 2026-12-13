@@ -1,68 +1,67 @@
 # Prototype observability
 
-Run these commands from the root of the `prototype-integration` worktree
-using Node.js 24.24.0 LTS, Bash, OpenSSL and Docker Compose v5.7.0. The overlay uses
-Prometheus `prom/prometheus:v3.13.7`, Grafana `grafana/grafana:13.4.0-ubuntu`,
-and PostgreSQL 17.12 and Nginx 1.30.9 Alpine images. It builds
-`health-aware-prototype-app:wp4a` and `health-aware-prototype-candidate:wp4a`
-from the same modernized app source. Runtime version settings distinguish
-the stable (1.0.0) and candidate (2.0.0) services.
+The [final prototype guide](final-prototype.md) covers the deployment
+modes, Compose order and shutdown. The controller-enabled WP4B environment
+used Nginx on 38080 and Grafana on 33000. The separately verified refined
+project used a static stable route on 38180 and Grafana on 33100. Both
+sets of ports were loopback-only. The projects and their data are retained.
 
-## Isolated startup
+## Private environment instructions
 
-For the existing prototype, keep `.env.prototype` and start with the
-validated `-wp4a` volume copies. See the [modernization runbook](prototype-modernization.md)
-before migrating an existing WP3 installation. The credential creation
-command below applies only to a fresh project.
-
-
-On first use, verify that the project name and both ports are available.
-Generate the ignored private environment file once. Keep the same file
-for subsequent starts with these volumes.
+Use a fresh, dedicated checkout and Bash with OpenSSL. Confirm that
+`.env.prototype` is ignored and absent, and that the project, volumes,
+network and selected ports are unused. For example, with the proposed
+project name and the default prototype ports, inspect the following.
 
 ```bash
 git check-ignore .env.prototype
-docker ps -a --filter label=com.docker.compose.project=health-aware-prototype
-docker volume ls --filter name=health-aware-prototype
-docker network ls --filter name=health-aware-prototype
+docker ps -a --filter label=com.docker.compose.project=health-aware-final-demo
+docker volume ls --filter name=health-aware-final-demo
+docker network ls --filter name=health-aware-final-demo
 ss -ltn '( sport = :38080 or sport = :33000 )'
+```
+
+For empty stores only, generate credentials once. Stop if generation fails.
+Keep the private file with its corresponding volumes across restarts.
+
+```bash
 (
   set -e -o noclobber
   umask 077
+  db_password=$(openssl rand -hex 32)
+  grafana_password=$(openssl rand -hex 32)
   printf 'POSTGRES_USER=prototype\nPOSTGRES_DB=prototype\nPOSTGRES_PASSWORD=%s\nPROTOTYPE_GRAFANA_USER=prototype-admin\nPROTOTYPE_GRAFANA_PASSWORD=%s\n' \
-    "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env.prototype
+    "$db_password" "$grafana_password" > .env.prototype
 )
-stat -c '%a %n' .env.prototype  # expect 600
+stat -c '%a %n' .env.prototype
 ```
 
-Set the following in each operator shell. The controller inherits these
-settings and uses the same worktree's `runtime/nginx/` and `deployments/`.
+Expect mode 600. Never publish the file, expanded environment or full
+resolved Compose output. Changing bootstrap values does not rotate existing
+database credentials. Use the [setup sequence](final-prototype.md#future-controller-compatible-setup)
+before running any services.
 
-```bash
-unset POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB PROTOTYPE_GRAFANA_USER PROTOTYPE_GRAFANA_PASSWORD COMPOSE_DISABLE_ENV_FILE
-export COMPOSE_FILE="$PWD/compose.yaml:$PWD/compose.prototype.yaml"
-export COMPOSE_ENV_FILES="$PWD/.env.prototype"
-export COMPOSE_PROJECT_NAME=health-aware-prototype
-export COMPOSE_PROFILES=routing
-export DEPLOYMENT_PROXY_URL=http://127.0.0.1:38080/api/work
+## Check the running stack
 
-node tools/controller/init-nginx-runtime.mjs
-docker compose config --quiet
-docker compose config --services
-docker compose config --images
-docker compose pull --policy missing db nginx prometheus grafana
-docker run --rm --network none --entrypoint /bin/promtool \
-  --mount "type=bind,src=$PWD/infra/prometheus/prometheus.yml,dst=/etc/prometheus/prometheus.yml,readonly" \
-  prom/prometheus:v3.13.7 check config /etc/prometheus/prometheus.yml
-docker compose build app candidate
-docker compose up -d --no-build --pull never --wait --wait-timeout 120
-```
-
-The stack publishes Nginx at `http://127.0.0.1:38080` and Grafana at
-`http://127.0.0.1:33000`. Sign in with the credentials in the private
-environment file and open `/d/prototype-observability`. Grafana uses the
-internal data source UID `prototype-prometheus`. Compose does not publish
-host ports for Prometheus, PostgreSQL, either app, or the metrics listeners.
+- Require HTTP 200 from Grafana `/api/health`, database `ok` and version
+  13.4.0. During the initial bounded startup only, a refusal or reset before
+  a response can be pending. A complete 503 with database `ok` and
+  `apiserver` equal to `not ready` can also be pending. Never ignore a failed
+  database check, interrupted response or regression after readiness.
+- Inspect fresh logs for SQLite errors, locks, failed migrations and plugin
+  problems. The refined startup completed migrations. Missing optional
+  plugin and alerting provisioning directories produced log errors, and
+  Grafana warned about duplicate plugin loading, a deprecated security
+  setting and a provisioned external ID. The required checks below passed.
+- Verify the provisioned `prototype-prometheus` datasource at
+  `http://prometheus:9090`, its health and the six queries in
+  `/d/prototype-observability`. Use the private login. Confirm the
+  [dashboard definition](../infra/grafana/dashboards/prototype.json)
+  matches the served panels.
+- Inspect Prometheus `/api/v1/targets` and `/api/v1/status/runtimeinfo`
+  internally. Expect two recent successful scrapes and 90-day retention.
+  PostgreSQL, Prometheus, the application services and their metrics ports
+  have no host publications in the integrated configuration.
 
 ## Read the dashboard
 
@@ -86,46 +85,14 @@ A newly sampled series needs at least two points for a rate, and p95
 requires completed observations. Failed scrapes show DOWN in the status
 panel. Time-series panels leave missing values as gaps.
 
-## Bounded functional demonstration
+In the verified copy, both historical scrape status and workload rate
+matched the retained reference observations. The operator also inspected
+12 December 2026, 03:10:21–03:20:21 UTC. Data ages out of a running TSDB.
+New stores cannot reproduce that history. Preserve independent evidence
+before migration and use verified copies for continuity checks.
 
-Run a few requests through Nginx and directly to the candidate. Observe
-both slots before injecting a fault. Allow at least two scrapes before
-checking rates, and repeat the candidate failure after an intervening scrape
-to capture a positive 5xx rate on the initially lazy series.
+## Shutdown
 
-```bash
-for i in 1 2 3; do curl --noproxy '*' -fsS "$DEPLOYMENT_PROXY_URL"; echo; done
-docker compose exec -T app node -e 'fetch("http://candidate:3000/api/work").then(async r => console.log(r.status, await r.text()))'
-sleep 11
-(
-  set -e
-  trap 'docker compose exec -T candidate rm -f /tmp/health-aware-workload-fault' EXIT
-  docker compose exec -T candidate touch /tmp/health-aware-workload-fault
-  for i in 1 2; do
-    docker compose exec -T app node -e 'fetch("http://candidate:3000/api/work").then(async r => { console.log(r.status, await r.text()); if (r.status !== 500) process.exitCode = 1; })'
-    sleep 6
-  done
-)
-docker compose exec -T app node -e 'fetch("http://candidate:3000/api/work").then(async r => { console.log(r.status, await r.text()); if (!r.ok) process.exitCode = 1; })'
-```
-
-If interrupted, explicitly clear `/tmp/health-aware-workload-fault` in
-the prototype candidate using the trap command above. Leave routing under
-the existing controller. This check does not exercise promotion or recovery.
-
-## Storage and shutdown
-
-Prometheus uses `storage.tsdb.retention.time: 90d` and the persistent
-`health-aware-prototype_prometheus-data-wp4a` volume. This policy applies to
-operational monitoring data only. It is a time window, so disk use depends
-on sample volume and series cardinality. While running, inspect usage with
-`docker compose exec -T prometheus du -sh /prometheus` and inspect the
-volume identity with `docker volume inspect health-aware-prototype_prometheus-data-wp4a`.
-
-```bash
-docker compose --project-name health-aware-prototype stop grafana prometheus nginx candidate app db
-docker compose --project-name health-aware-prototype ps --all
-```
-
-The stop command preserves the prototype containers, network and volumes
-for the next development phase.
+Use the [scoped shutdown](final-prototype.md#controlled-shutdown). Retain
+the full Grafana directory, including any SQLite sidecars. Preserve the
+Prometheus TSDB separately from the closed study's client evidence.
